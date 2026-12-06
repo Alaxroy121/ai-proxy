@@ -21,7 +21,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 PENDING_TTL = 300  # seconds to reply with a budget number
-GUIDED_ACTIONS = ("limit", "reqlimit", "rm")
+GUIDED_ACTIONS = ("limit", "reqlimit", "reqmin", "rm")
 
 ADMIN_IDS = {s.strip() for s in os.getenv("TELEGRAM_ADMIN_IDS", "").split(",") if s.strip()}
 MILESTONES = (50, 80, 100)  # live progress pushes when a key crosses these %
@@ -40,12 +40,15 @@ COMMAND_MENU = [
     ("sitereset", "Auto-reset schedule: /sitereset <V1> <hours>"),
     ("sitelimit", "Site token budget: /sitelimit <V1> <n>"),
     ("sitereqlimit", "Site request budget: /sitereqlimit <V1> <n>"),
+    ("sitereqmin", "Site req/min/key: /sitereqmin <V1> <rpm>"),
     ("sitetimeout", "Site timeout: /sitetimeout <V1> <sec>"),
     ("siteheaders", "Site headers: /siteheaders <V1> <ref> <title>"),
     ("siterm", "Remove website: /siterm <V1>"),
     ("add", "Add a key: /add <key> [V1]"),
     ("limit", "Token budget per key: /limit <num> <n>"),
     ("reqlimit", "Request budget per key: /reqlimit <num> <n>"),
+    ("reqmin", "Req/min limit per key: /reqmin <num> <rpm>"),
+    ("syncendpoints", "Sync OpenAI endpoints now"),
     ("rm", "Remove a key: /rm <num>"),
     ("enable", "Re-enable a key: /enable <num>"),
     ("disable", "Take a key offline: /disable <num>"),
@@ -71,13 +74,16 @@ HELP_TEXT = (
     "/sitereset <V1..V10> <hours> – auto-reset usage every N hours (0 = off)\n"
     "/sitelimit <V1..V10> <tokens> – default token budget on that site\n"
     "/sitereqlimit <V1..V10> <n> – default request budget on that site\n"
+    "/sitereqmin <V1..V10> <rpm> – max req/min per key on that site\n"
     "/sitetimeout <V1..V10> <sec> – request timeout on that site\n"
     "/siteheaders <V1..V10> <ref> <title> – custom headers (`-` keeps global)\n"
-    "/siterm <V1..V10> – remove website slot\n\n"
+    "/siterm <V1..V10> – remove website slot\n"
+    "/syncendpoints – update OpenAI endpoint list from OpenAPI spec\n\n"
     "🔑 *Keys Management:*\n"
     "/add <key> `[V1..V10]` – add key to a website (default: first site)\n"
     "/limit <num> <tokens> – token budget for one key (`0` or `off` = unlimited)\n"
     "/reqlimit <num> <n> – request budget for one key (`0` or `off` = unlimited)\n"
+    "/reqmin <num> <rpm> – req/min cap for one key (`0` or `off` = unlimited)\n"
     "/rm <num|mask> – remove key\n"
     "/enable <num> – re-enable key\n"
     "/disable <num> – take key offline\n"
@@ -324,6 +330,8 @@ async def render_sites(pool=None) -> str:
             bits += f" · lim {_fmt(s['token_budget'])}"
         if (s.get("req_budget") or 0) > 0:
             bits += f" · req {_fmt(s['req_budget'])}"
+        if (s.get("req_per_min") or 0) > 0:
+            bits += f" · {s['req_per_min']}/m"
         if (s.get("timeout") or 0) > 0:
             bits += f" · t/o {s['timeout']}s"
         if s.get("referer") or s.get("title"):
@@ -378,6 +386,8 @@ async def render_site_detail(pool, sid: str) -> str:
         lines.append(f"⚙️ Token budget/key: `{_fmt(site['token_budget'])}`")
     if (site.get("req_budget") or 0) > 0:
         lines.append(f"⚙️ Request budget/key: `{site['req_budget']:,}`")
+    if (site.get("req_per_min") or 0) > 0:
+        lines.append(f"🚦 Rate limit/key: `{site['req_per_min']:,} req/min`")
     if (site.get("timeout") or 0) > 0:
         lines.append(f"⏱ Timeout: `{site['timeout']}s`")
     if site.get("referer") or site.get("title"):
@@ -408,19 +418,24 @@ async def fetch_site_models(pool, sid: str, bot_data, force: bool = False) -> st
         if key is None:
             err = "no key assigned to this site"
         else:
-            url = f"{site['url'].rstrip('/')}/models"
+            candidates = appmod.build_upstream_candidates(site["url"], "/models")
             headers = {"Accept": "application/json"}
             if site.get("referer") or appmod.HTTP_REFERER:
                 headers["HTTP-Referer"] = site.get("referer") or appmod.HTTP_REFERER
             if site.get("title") or appmod.X_TITLE:
                 headers["X-Title"] = site.get("title") or appmod.X_TITLE
             try:
-                async with httpx.AsyncClient(timeout=20) as client:
-                    resp = await client.get(
-                        url, headers={**headers, "Authorization": f"Bearer {key.key}"})
-                    if resp.status_code in (401, 403):
+                resp = None
+                async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+                    for idx, url in enumerate(candidates):
                         resp = await client.get(
-                            url, headers={**headers, "X-Api-Key": key.key})
+                            url, headers={**headers, "Authorization": f"Bearer {key.key}"})
+                        if resp.status_code in (401, 403):
+                            resp = await client.get(
+                                url, headers={**headers, "X-Api-Key": key.key})
+                        if resp.status_code in (404, 405) and idx + 1 < len(candidates):
+                            continue
+                        break
                 if resp.status_code >= 400:
                     err = f"HTTP {resp.status_code}: {resp.text[:160]}"
                 else:
@@ -515,6 +530,8 @@ def _stats_lines(items) -> list[str]:
             bits += f" | req {_bar(ks.req_used, ks.eff_req_limit(), width=8)}"
         elif ks.req_used:
             bits += f" | req {ks.req_used:,}"
+        if ks.eff_rpm_limit() > 0:
+            bits += f" | {ks.rpm_used()}/{ks.eff_rpm_limit()}/m"
         bits += f" ok={ks.success} fail={ks.fails}"
         if ks.cached_tokens:
             bits += f" ({_fmt(ks.cached_tokens)} cached)"
@@ -603,6 +620,8 @@ def render_config(pool=None) -> str:
             bits += f" lim={_fmt(s['token_budget'])}"
         if (s.get("req_budget") or 0) > 0:
             bits += f" req={s['req_budget']}"
+        if (s.get("req_per_min") or 0) > 0:
+            bits += f" rpm={s['req_per_min']}/m"
         if (s.get("timeout") or 0) > 0:
             bits += f" t/o={s['timeout']}s"
         if s.get("referer") or s.get("title"):
@@ -616,6 +635,8 @@ def render_config(pool=None) -> str:
         f"websites:\n{sitelines}\n"
         f"token budget/key: `{appmod.MAX_TOKENS_PER_KEY}` (0 = unlimited)\n"
         f"request budget/key: `{getattr(appmod, 'MAX_REQS_PER_KEY', 0)}` (0 = unlimited)\n"
+        f"rate limit/key: `{getattr(appmod, 'MAX_RPM_PER_KEY', 0)} req/min` (0 = unlimited)\n"
+        f"OpenAI endpoints: `{len(getattr(appmod, '_KNOWN_API_ENDPOINTS', ()))}` (auto-sync `{getattr(appmod, 'OPENAI_ENDPOINTS_SYNC_HOURS', 24):g}h`)\n"
         f"live milestones: `50/80/100%` (tokens & requests)\n"
         f"auto digest: `{os.getenv('LIVE_DIGEST_MIN', '0')} min (0 = off)`\n"
         f"store: `{store}`\n"
@@ -765,20 +786,30 @@ async def _route_button(data: str, pool, ctx, update=None):
         return "♻️ Counters zeroed — sequence restarts at key 1.\n\n" + render_stats(pool), stats_keyboard(pool)
     if data == "reset:no":
         return render_stats(pool), stats_keyboard(pool)
-    for _act in ("limit", "reqlimit", "rm"):
+    for _act in ("limit", "reqlimit", "reqmin", "rm"):
         if data == f"guided:{_act}":
-            titles = {"limit": "⚙️ Token budget", "reqlimit": "⚙️ Request budget", "rm": "🗑 Remove a key"}
+            titles = {
+                "limit": "⚙️ Token budget",
+                "reqlimit": "⚙️ Request budget",
+                "reqmin": "🚦 Req/min limit",
+                "rm": "🗑 Remove a key",
+            }
             return titles[_act] + " — pick a website:", await action_site_keyboard(pool, _act)
-    for _act in ("limit", "reqlimit", "rm"):
+    for _act in ("limit", "reqlimit", "reqmin", "rm"):
         if data.startswith(f"{_act}site:"):
             sid = data.split(":", 1)[1]
             import app as _appmod
             if sid not in [s["id"] for s in _appmod.sites.sites]:
                 return "❓ Unknown site.", await action_site_keyboard(pool, _act)
-            nouns = {"limit": "token budget", "reqlimit": "request budget", "rm": "removal"}
+            nouns = {
+                "limit": "token budget",
+                "reqlimit": "request budget",
+                "reqmin": "req/min limit",
+                "rm": "removal",
+            }
             return (f"*{nouns[_act].title()}* — pick a key on `{sid}`:",
                     await action_key_keyboard(pool, _act, sid))
-    for _act in ("limit", "reqlimit"):
+    for _act in ("limit", "reqlimit", "reqmin"):
         if data.startswith(f"{_act}key:"):
             parts = data.split(":")
             num = parts[1] if len(parts) > 2 else ""
@@ -791,8 +822,8 @@ async def _route_button(data: str, pool, ctx, update=None):
             uid = (update.effective_user.id if update is not None and update.effective_user else 0)
             ctx.bot_data.setdefault("pending", {})[uid] = {
                 "action": _act, "key": ks.key, "site": site, "ts": time.time()}
-            noun = "token budget" if _act == "limit" else "request budget"
-            return (f"✏️ Reply with the {noun} number for `{ks.masked}` "
+            nouns = {"limit": "token budget", "reqlimit": "request budget", "reqmin": "req/min limit"}
+            return (f"✏️ Reply with the {nouns[_act]} number for `{ks.masked}` "
                     f"(`0` or `off` = unlimited), or /cancel.",
                     CANCEL_KEYBOARD)
     if data.startswith("rmkey:"):
@@ -1011,6 +1042,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         masked = await pool.set_token_limit(pend["key"], val)
         what = "Token budget"
         desc = "`unlimited` (token limit disabled)" if val < 0 else f"`{val:,}` tokens"
+    elif pend["action"] == "reqmin":
+        masked = await pool.set_rpm_limit(pend["key"], val)
+        what = "Req/min limit"
+        desc = "`unlimited` (req/min limit disabled)" if val < 0 else f"`{val:,}` req/min"
     else:
         masked = await pool.set_req_limit(pend["key"], val)
         what = "Request budget"
@@ -1110,6 +1145,31 @@ async def cmd_reqlimit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=await action_site_keyboard(ctx.bot_data["pool"], "reqlimit"))
 
 
+async def cmd_reqmin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return await _deny(update)
+    if len(ctx.args) == 2:
+        val_str = ctx.args[1].lower().strip()
+        if val_str in ("0", "off", "unlim", "unlimited", "none", "-1"):
+            limit_val = -1
+            desc = "`unlimited` (req/min limit disabled)"
+        elif val_str.isdigit():
+            limit_val = int(val_str)
+            desc = f"`{limit_val:,}` req/min"
+        else:
+            return await update.message.reply_text("Usage: /reqmin <num> <rpm|0|off>")
+        masked = await ctx.bot_data["pool"].set_rpm_limit(ctx.args[0], limit_val)
+        if not masked:
+            return await update.message.reply_text("❓ Key not found.")
+        await update.message.reply_text(f"🚦 Req/min limit for `{masked}`: {desc}", parse_mode="Markdown")
+        return
+    if len(ctx.args) == 1:
+        return await _begin_guided(update, ctx, "reqmin", ctx.args[0])
+    await update.message.reply_text("🚦 Req/min limit — pick a website first (or type `/reqmin <num> <rpm>`):",
+                                    parse_mode="Markdown",
+                                    reply_markup=await action_site_keyboard(ctx.bot_data["pool"], "reqmin"))
+
+
 async def _begin_guided(update, ctx, action: str, ident: str):
     """Jump straight to the value prompt when the key is already known."""
     import time
@@ -1122,7 +1182,8 @@ async def _begin_guided(update, ctx, action: str, ident: str):
     uid = update.effective_user.id
     ctx.bot_data.setdefault("pending", {})[uid] = {
         "action": action, "key": ks.key, "site": ks.site, "ts": time.time()}
-    noun = "token budget" if action == "limit" else "request budget"
+    nouns = {"limit": "token budget", "reqlimit": "request budget", "reqmin": "req/min limit"}
+    noun = nouns.get(action, "request budget")
     await update.message.reply_text(
         f"✏️ Reply with the {noun} number for `{ks.masked}` (`0` or `off` = unlimited), or /cancel.",
         parse_mode="Markdown", reply_markup=CANCEL_KEYBOARD)
@@ -1284,6 +1345,44 @@ async def cmd_sitereqlimit(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown")
 
 
+async def cmd_sitereqmin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return await _deny(update)
+    if len(ctx.args) != 2:
+        return await update.message.reply_text("Usage: /sitereqmin <V1..V10> <rpm|0|off>  e.g. /sitereqmin V1 15 (0 = unlimited)")
+    import app as appmod
+    val_str = ctx.args[1].lower().strip()
+    if val_str in ("0", "off", "unlim", "unlimited", "none", "-1"):
+        rpm = -1
+        desc = "`unlimited` (req/min limit disabled for this site)"
+    elif val_str.isdigit():
+        rpm = int(val_str)
+        desc = f"`{rpm:,}` req/min per key"
+    else:
+        return await update.message.reply_text("Usage: /sitereqmin <V1..V10> <rpm|0|off>")
+    ok = await appmod.sites.configure_site(ctx.args[0], req_per_min=rpm)
+    if not ok:
+        return await update.message.reply_text("❓ Unknown site (V1–V10).")
+    await update.message.reply_text(
+        f"🚦 Rate limit on `{appmod.SiteManager.norm(ctx.args[0])}`: {desc}" + appmod.sites.save_status_note(),
+        parse_mode="Markdown")
+
+
+async def cmd_syncendpoints(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not _is_admin(update):
+        return await _deny(update)
+    import app as appmod
+    res = await appmod.sync_openai_endpoints()
+    if res.get("ok"):
+        await update.message.reply_text(
+            f"🔄 OpenAI endpoints synced: `{res['count']}` total (`+{res.get('added', 0)}` new).",
+            parse_mode="Markdown")
+    else:
+        await update.message.reply_text(
+            f"⚠️ Endpoint sync failed: `{res.get('error', 'unknown')}` (`{res.get('count', 0)}` cached).",
+            parse_mode="Markdown")
+
+
 async def cmd_sitetimeout(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return await _deny(update)
@@ -1342,7 +1441,7 @@ async def live_progress(ctx: ContextTypes.DEFAULT_TYPE):
     ms: dict = ctx.bot_data.setdefault("ms", {})
     seeded = "ms_seeded" in ctx.bot_data
 
-    for ks in pool.keys:
+    for ks in list(pool.keys):
         # 1. Token limit milestone tracking
         tlim = ks.eff_token_limit()
         if tlim > 0:
@@ -1417,7 +1516,7 @@ async def watch_keys(ctx: ContextTypes.DEFAULT_TYPE):
     import time
     pool = ctx.bot_data["pool"]
     prev: dict = ctx.bot_data.setdefault("prev_over", {})
-    cur = {k.key: (not k.available) for k in pool.keys}
+    cur = {k.key: (not k.available) for k in list(pool.keys)}
     if not prev:
         ctx.bot_data["prev_over"] = cur
         return
@@ -1561,13 +1660,32 @@ async def cmd_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Menu sync failed: `{info}`\nPaste this to support.", parse_mode="Markdown")
 
 
+async def _bot_error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    """Prevent transient long-polling network blips from crashing or stalling Telegram polling."""
+    err = ctx.error
+    print(f"[telegram] polling/handler error: {err}")
+
+
 def build_bot_app(pool) -> Application:
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN environment variable is not set!")
 
-    app = Application.builder().token(token).post_init(_post_init).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(20.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .pool_timeout(20.0)
+        .get_updates_connect_timeout(20.0)
+        .get_updates_read_timeout(45.0)
+        .get_updates_pool_timeout(20.0)
+        .post_init(_post_init)
+        .build()
+    )
+    app.add_error_handler(_bot_error_handler)
     app.bot_data["pool"] = pool
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(CommandHandler("start", cmd_start))
@@ -1585,6 +1703,7 @@ def build_bot_app(pool) -> Application:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CommandHandler("limit", cmd_limit))
     app.add_handler(CommandHandler("reqlimit", cmd_reqlimit))
+    app.add_handler(CommandHandler(["reqmin", "rpmlimit"], cmd_reqmin))
     app.add_handler(CommandHandler("sites", cmd_sites))
     app.add_handler(CommandHandler("siteadd", cmd_siteadd))
     app.add_handler(CommandHandler("sitename", cmd_sitename))
@@ -1594,6 +1713,8 @@ def build_bot_app(pool) -> Application:
     app.add_handler(CommandHandler("sitereset", cmd_sitereset))
     app.add_handler(CommandHandler("sitelimit", cmd_sitelimit))
     app.add_handler(CommandHandler("sitereqlimit", cmd_sitereqlimit))
+    app.add_handler(CommandHandler(["sitereqmin", "siterpmlimit"], cmd_sitereqmin))
+    app.add_handler(CommandHandler("syncendpoints", cmd_syncendpoints))
     app.add_handler(CommandHandler("sitetimeout", cmd_sitetimeout))
     app.add_handler(CommandHandler("siteheaders", cmd_siteheaders))
     app.add_handler(CommandHandler("siterm", cmd_siterm))

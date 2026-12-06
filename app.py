@@ -5,19 +5,23 @@ the next key. Preemptive per-key token budgets: switch BEFORE the
 provider errors.
 """
 import asyncio
+import codecs
 import json
+import math
 import os
 import re
 import time
 import zlib
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 import httpx
 from fastapi import FastAPI, Request, HTTPException, Depends
-from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, StreamingResponse, PlainTextResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 
@@ -33,8 +37,14 @@ X_TITLE = os.getenv("X_TITLE", "Key Rotating Proxy")
 # else estimates (chars // 4). Resets on restart, or via Telegram /resetusage.
 MAX_TOKENS_PER_KEY = int(os.getenv("MAX_TOKENS_PER_KEY", "0"))
 MAX_REQS_PER_KEY = int(os.getenv("MAX_REQS_PER_KEY", os.getenv("MAX_REQUESTS_PER_KEY", "0")))
+MAX_RPM_PER_KEY = int(os.getenv("MAX_RPM_PER_KEY", "0"))
 MAX_RETRIES_PER_REQUEST = int(os.getenv("MAX_RETRIES_PER_REQUEST", "10"))
 REQUEST_TIMEOUT_SEC = int(os.getenv("REQUEST_TIMEOUT_SEC", "120"))
+OPENAI_OPENAPI_SPEC_URL = os.getenv(
+    "OPENAI_OPENAPI_SPEC_URL",
+    "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.yaml",
+).strip()
+OPENAI_ENDPOINTS_SYNC_HOURS = float(os.getenv("OPENAI_ENDPOINTS_SYNC_HOURS", "24"))
 KEYS_FILE = os.getenv("KEYS_FILE", "keys.txt")
 USAGE_WAL = os.getenv("USAGE_WAL", "usage.wal")
 FLUSH_SEC = int(os.getenv("FLUSH_SEC", "5"))
@@ -90,12 +100,14 @@ class KeyState:
     cached_tokens: int = 0
     req_used: int = 0
     req_limit: int = 0
+    rpm_limit: int = 0
     token_limit: int = 0
     site: str = "V1"
     disabled: bool = False
     exhausted: bool = False
     exhausted_reason: str = ""
     cooldown_until: float = 0.0
+    rpm_timestamps: deque = field(default_factory=deque, repr=False, compare=False)
 
     def __post_init__(self):
         k = self.key.strip()
@@ -132,6 +144,44 @@ class KeyState:
             return sb
         return MAX_REQS_PER_KEY
 
+    def eff_rpm_limit(self) -> int:
+        if self.rpm_limit < 0:
+            return 0  # explicitly set to unlimited
+        if self.rpm_limit > 0:
+            return self.rpm_limit
+        sb = site_rpm_budget(self.site)
+        if sb < 0:
+            return 0  # site explicitly set to unlimited
+        if sb > 0:
+            return sb
+        return MAX_RPM_PER_KEY
+
+    def _prune_rpm(self, now: Optional[float] = None) -> float:
+        t = time.time() if now is None else now
+        cutoff = t - 60.0
+        while self.rpm_timestamps and self.rpm_timestamps[0] <= cutoff:
+            self.rpm_timestamps.popleft()
+        return t
+
+    def rpm_used(self, now: Optional[float] = None) -> int:
+        self._prune_rpm(now)
+        return len(self.rpm_timestamps)
+
+    def rpm_exceeded(self, now: Optional[float] = None) -> bool:
+        lim = self.eff_rpm_limit()
+        return lim > 0 and self.rpm_used(now) >= lim
+
+    def rpm_wait_seconds(self, now: Optional[float] = None) -> float:
+        t = self._prune_rpm(now)
+        lim = self.eff_rpm_limit()
+        if lim <= 0 or len(self.rpm_timestamps) < lim:
+            return 0.0
+        return max(0.0, (self.rpm_timestamps[0] + 60.0) - t)
+
+    def record_rpm_hit(self, now: Optional[float] = None):
+        t = self._prune_rpm(now)
+        self.rpm_timestamps.append(t)
+
     def over_budget(self) -> bool:
         tlim = self.eff_token_limit()
         if tlim > 0 and self.tokens_used >= tlim:
@@ -145,7 +195,11 @@ class KeyState:
     def available(self) -> bool:
         if self.disabled or self.exhausted:
             return False
-        return not self.over_budget()
+        if self.over_budget():
+            return False
+        if self.rpm_exceeded():
+            return False
+        return True
 
     def status_reason(self) -> str:
         if self.disabled:
@@ -164,6 +218,12 @@ class KeyState:
         if r_over:
             tok_part = f", tokens {_fmt_num(self.tokens_used)}/{_fmt_num(tlim)}" if tlim > 0 else f", tokens {_fmt_num(self.tokens_used)}"
             return f"request limit reached ({self.req_used}/{rlim}{tok_part})"
+        rpmlim = self.eff_rpm_limit()
+        if rpmlim > 0:
+            used_m = self.rpm_used()
+            if used_m >= rpmlim:
+                wait_s = math.ceil(self.rpm_wait_seconds())
+                return f"RPM limit ({used_m}/{rpmlim}/min, {wait_s}s)"
         return "in rotation"
 
 
@@ -284,9 +344,27 @@ class KeyPool:
         return None
 
     async def next_key(self, site_id: Optional[str] = None,
-                       skip: Optional[set] = None) -> Optional[KeyState]:
+                       skip: Optional[set] = None,
+                       reserve_rpm: bool = False) -> Optional[KeyState]:
         async with self._lock:
-            return await self._scan_locked(site_id, skip)
+            ks = await self._scan_locked(site_id, skip)
+            if ks is not None and reserve_rpm:
+                ks.record_rpm_hit()
+            return ks
+
+    async def min_rpm_wait(self, site_id: Optional[str] = None) -> Optional[float]:
+        """If site keys exist and are blocked solely by RPM limits, return min wait seconds."""
+        async with self._lock:
+            now = time.time()
+            waits = []
+            for ks in self.keys:
+                if site_id is not None and ks.site != site_id:
+                    continue
+                if ks.disabled or ks.exhausted or ks.over_budget():
+                    continue
+                if ks.rpm_exceeded(now):
+                    waits.append(ks.rpm_wait_seconds(now))
+            return min(waits) if waits else None
 
     async def advance_past(self, bad: KeyState, site_id: Optional[str] = None) -> Optional[KeyState]:
         """Skip a failed key for the current request only (next retry)."""
@@ -344,13 +422,27 @@ class KeyPool:
             i = self._find_index(ident)
             if i is None:
                 return None
-            self.keys[i].req_limit = max(0, limit)
+            self.keys[i].req_limit = limit
             full, masked = self.keys[i].key, self.keys[i].masked
         if self.store is not None:
             try:
-                await self.store.update_key(full, req_limit=max(0, limit))
+                await self.store.update_key(full, req_limit=limit)
             except Exception as e:
                 print(f"[store] limit save failed: {e}")
+        return masked
+
+    async def set_rpm_limit(self, ident: str, limit: int) -> Optional[str]:
+        async with self._lock:
+            i = self._find_index(ident)
+            if i is None:
+                return None
+            self.keys[i].rpm_limit = limit
+            full, masked = self.keys[i].key, self.keys[i].masked
+        if self.store is not None:
+            try:
+                await self.store.update_key(full, rpm_limit=limit)
+            except Exception as e:
+                print(f"[store] rpm limit save failed: {e}")
         return masked
 
     async def status(self, site_id: Optional[str] = None):
@@ -367,6 +459,9 @@ class KeyPool:
                 "req_used": ks.req_used,
                 "req_limit": ks.req_limit,
                 "eff_req_limit": ks.eff_req_limit(),
+                "rpm_used": ks.rpm_used(),
+                "rpm_limit": ks.rpm_limit,
+                "eff_rpm_limit": ks.eff_rpm_limit(),
                 "over_budget": ks.over_budget(),
                 "disabled": ks.disabled,
                 "exhausted": ks.exhausted,
@@ -447,6 +542,7 @@ class KeyPool:
                 ks.exhausted = False
                 ks.exhausted_reason = ""
                 ks.cooldown_until = 0.0
+                ks.rpm_timestamps.clear()
         await self.outbox.reset(self.store, site_id, targets)
 
     async def reset_all(self):
@@ -477,6 +573,7 @@ class KeyPool:
                     ks.fails = int(d.get("fails", ks.fails or 0))
                     ks.req_used = int(d.get("req_used", ks.req_used or 0))
                     ks.req_limit = int(d.get("req_limit", ks.req_limit or 0))
+                    ks.rpm_limit = int(d.get("rpm_limit", ks.rpm_limit or 0))
                     ks.token_limit = int(d.get("token_limit", ks.token_limit or 0))
                     ks.site = str(d.get("site", ks.site or "V1") or "V1")
                     if "disabled" in d:
@@ -562,6 +659,9 @@ class SiteManager:
                 rb = int(os.getenv(f"{sid}_REQ_BUDGET", "0"))
                 if rb > 0:
                     site_entry["req_budget"] = rb
+                rpm = int(os.getenv(f"{sid}_RPM_LIMIT", os.getenv(f"{sid}_REQ_PER_MIN", "0")))
+                if rpm > 0:
+                    site_entry["req_per_min"] = rpm
                 initial_sites.append(site_entry)
 
         if not initial_sites:
@@ -579,7 +679,8 @@ class SiteManager:
     @staticmethod
     def _blank(sid: str, url: str) -> dict:
         return {"id": sid, "url": url, "reset_hours": 0, "last_reset": 0.0,
-                "token_budget": 0, "req_budget": 0, "timeout": 0, "referer": "", "title": ""}
+                "token_budget": 0, "req_budget": 0, "req_per_min": 0,
+                "timeout": 0, "referer": "", "title": ""}
 
     @classmethod
     def norm(cls, sid: str) -> str:
@@ -609,6 +710,7 @@ class SiteManager:
                           "last_reset": float(s.get("last_reset") or 0),
                           "token_budget": int(s.get("token_budget") or 0),
                           "req_budget": int(s.get("req_budget") or 0),
+                          "req_per_min": int(s.get("req_per_min") or 0),
                           "timeout": int(s.get("timeout") or 0),
                           "referer": s.get("referer") or "",
                           "title": s.get("title") or ""})
@@ -734,7 +836,7 @@ class SiteManager:
             if a is None or b is None:
                 return False
             for field in ("url", "reset_hours", "last_reset",
-                          "token_budget", "req_budget", "timeout", "referer", "title"):
+                          "token_budget", "req_budget", "req_per_min", "timeout", "referer", "title"):
                 a[field], b[field] = b[field], a[field]
         await self._save()
         return True
@@ -763,8 +865,8 @@ class SiteManager:
         sid = self.norm(sid)
         return next((s for s in self.sites if s["id"] == sid), None)
 
-    async def configure_site(self, sid: str, token_budget=None, req_budget=None, timeout=None,
-                             referer=None, title=None) -> bool:
+    async def configure_site(self, sid: str, token_budget=None, req_budget=None, req_per_min=None,
+                             timeout=None, referer=None, title=None) -> bool:
         sid = self.norm(sid)
         digits = "".join(filter(str.isdigit, sid))
         if not digits or not (1 <= int(digits) <= self.MAX_SITES):
@@ -779,6 +881,8 @@ class SiteManager:
                 hit["token_budget"] = int(token_budget)
             if req_budget is not None:
                 hit["req_budget"] = int(req_budget)
+            if req_per_min is not None:
+                hit["req_per_min"] = int(req_per_min)
             if timeout is not None:
                 hit["timeout"] = max(0, int(timeout))
             if referer is not None:
@@ -849,10 +953,65 @@ def site_req_budget(site_id: str) -> int:
     return int((s or {}).get("req_budget") or 0)
 
 
+def site_rpm_budget(site_id: str) -> int:
+    s = sites.get_site(site_id)
+    return int((s or {}).get("req_per_min") or 0)
+
+
 def site_timeout(site_id: str) -> int:
     s = sites.get_site(site_id)
     t = int((s or {}).get("timeout") or 0)
     return t if t > 0 else REQUEST_TIMEOUT_SEC
+
+
+class SiteHttpClients:
+    """Isolated per-site HTTP connection pools for long-running stability across V1..V10."""
+
+    def __init__(self):
+        self._clients: Dict[str, httpx.AsyncClient] = {}
+        self._lock = asyncio.Lock()
+        self._factory = httpx.AsyncClient
+
+    def _make_client(self):
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=30.0)
+        return httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=15.0, read=float(REQUEST_TIMEOUT_SEC), write=30.0, pool=15.0),
+            limits=limits,
+            follow_redirects=True,
+        )
+
+    async def get(self, site_id: str) -> httpx.AsyncClient:
+        async with self._lock:
+            if self._factory is not httpx.AsyncClient:
+                self._clients.clear()
+                self._factory = httpx.AsyncClient
+            c = self._clients.get(site_id)
+            if c is None or getattr(c, "is_closed", False):
+                c = self._make_client()
+                self._clients[site_id] = c
+            return c
+
+    async def reset(self, site_id: str):
+        async with self._lock:
+            c = self._clients.pop(site_id, None)
+        if c is not None:
+            try:
+                await c.aclose()
+            except Exception:
+                pass
+
+    async def close_all(self):
+        async with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for c in clients:
+            try:
+                await c.aclose()
+            except Exception:
+                pass
+
+
+site_clients = SiteHttpClients()
 
 
 def _num(v) -> int:
@@ -922,6 +1081,18 @@ def _extract_prompt_text(req_body: bytes) -> str:
         for item in inp:
             if isinstance(item, str):
                 parts.append(item)
+            elif isinstance(item, dict):
+                ic = item.get("content")
+                if isinstance(ic, str):
+                    parts.append(ic)
+                elif isinstance(ic, list):
+                    for part in ic:
+                        if isinstance(part, dict) and part.get("text"):
+                            parts.append(str(part["text"]))
+
+    instructions = data.get("instructions")
+    if isinstance(instructions, str):
+        parts.append(instructions)
 
     system = data.get("system")
     if isinstance(system, str):
@@ -1094,6 +1265,9 @@ def _extract_stream_text_and_usages(stream_bytes: bytes) -> tuple:
                 delta = obj.get("delta")
                 if isinstance(delta, dict) and delta.get("text"):
                     text_parts.append(str(delta["text"]))
+            # OpenAI Responses API streaming chunk
+            if obj.get("type") == "response.output_text.delta" and obj.get("delta"):
+                text_parts.append(str(obj["delta"]))
             # Gemini streaming chunk
             candidates = obj.get("candidates")
             if isinstance(candidates, list) and candidates:
@@ -1168,6 +1342,12 @@ def count_tokens(req_body: bytes, resp_body: bytes, data=None) -> tuple:
                         comp_text += str(c["text"])
             elif isinstance(content, str):
                 comp_text = content
+        if not comp_text and isinstance(data.get("output"), list):
+            for out_item in data["output"]:
+                if isinstance(out_item, dict) and isinstance(out_item.get("content"), list):
+                    for part in out_item["content"]:
+                        if isinstance(part, dict) and part.get("text"):
+                            comp_text += str(part["text"])
     prompt_est = estimate_tokens(prompt_text)
     comp_est = estimate_tokens(comp_text)
     if prompt_est or comp_est:
@@ -1227,6 +1407,7 @@ async def lifespan(app: FastAPI):
     app.state.store = store
     await pool.use_store(store)
     await sites.attach(store)
+    await _load_cached_openai_endpoints(store)
     print(f"[sites] loaded: {[(s['id'], s['url']) for s in sites.sites]} (/v1→V1, /v2→V2…)")
 
     async def _flusher():
@@ -1272,15 +1453,33 @@ async def lifespan(app: FastAPI):
                         except Exception:
                             pass
 
+    async def _endpoint_syncer():
+        """Periodically sync latest OpenAI API endpoints from official OpenAPI spec."""
+        if OPENAI_ENDPOINTS_SYNC_HOURS <= 0:
+            return
+        await asyncio.sleep(5)
+        while True:
+            try:
+                await sync_openai_endpoints(store)
+            except Exception as e:
+                print(f"[endpoints] auto-sync failed: {e}")
+            await asyncio.sleep(max(300.0, OPENAI_ENDPOINTS_SYNC_HOURS * 3600.0))
+
     flush_task = asyncio.create_task(_flusher())
     reset_task = asyncio.create_task(_auto_resetter())
+    endpoint_task = asyncio.create_task(_endpoint_syncer())
     if TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_IDS:
         try:
             from bot import build_bot_app
             tg_app = build_bot_app(pool)
             await tg_app.initialize()
             await tg_app.start()
-            await tg_app.updater.start_polling(drop_pending_updates=True)
+            await tg_app.updater.start_polling(
+                drop_pending_updates=True,
+                poll_interval=0.5,
+                timeout=30,
+                bootstrap_retries=-1,
+            )
         except Exception as e:
             print(f"[telegram] failed to start: {e}")
             tg_app = None
@@ -1289,12 +1488,14 @@ async def lifespan(app: FastAPI):
     yield
     flush_task.cancel()
     reset_task.cancel()
+    endpoint_task.cancel()
     try:
         await pool.outbox.flush(store)
         pool.store_ok = True
     except Exception as e:
         pool.store_ok = False
         print(f"[outbox] shutdown flush failed: {e}")
+    await site_clients.close_all()
     if tg_app is not None:
         try:
             await tg_app.updater.stop()
@@ -1329,6 +1530,10 @@ async def check_proxy_auth(request: Request,
     if cred is not None and cred.credentials == PROXY_API_KEY:
         return
     if request.headers.get("x-api-key") == PROXY_API_KEY:
+        return
+    if request.headers.get("x-goog-api-key") == PROXY_API_KEY:
+        return
+    if request.query_params.get("key") == PROXY_API_KEY:
         return
     raise HTTPException(status_code=401, detail="Invalid proxy API key")
 
@@ -1382,6 +1587,8 @@ _DROP_HEADERS = {
     "host",
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
+    "x-site",
     "content-length",
     "connection",
     "accept-encoding",
@@ -1393,10 +1600,211 @@ _DROP_HEADERS = {
     "upgrade",
     "proxy-connection",
     "proxy-authorization",
+    "forwarded",
 }
 
+_BUILTIN_API_ENDPOINTS = (
+    "/chat/completions",
+    "/completions",
+    "/responses/input_tokens",
+    "/responses/compact",
+    "/responses",
+    "/conversations",
+    "/embeddings",
+    "/images/generations",
+    "/images/edits",
+    "/images/variations",
+    "/videos/generations",
+    "/videos",
+    "/audio/transcriptions",
+    "/audio/translations",
+    "/audio/speech",
+    "/realtime/sessions",
+    "/realtime/transcription_sessions",
+    "/realtime/calls",
+    "/realtime",
+    "/moderations",
+    "/models",
+    "/files",
+    "/batches",
+    "/uploads",
+    "/vector_stores",
+    "/assistants",
+    "/threads",
+    "/fine_tuning",
+    "/containers",
+    "/evals",
+    "/messages/count_tokens",
+    "/messages",
+)
 
-def build_upstream_headers(incoming: Request, api_key: str, site_id: Optional[str] = None) -> dict:
+_KNOWN_API_ENDPOINTS: List[str] = list(_BUILTIN_API_ENDPOINTS)
+_OPENAI_ENDPOINTS_SYNCED_AT: float = 0.0
+_OPENAI_ENDPOINTS_SYNC_ERROR: str = ""
+
+
+def parse_openapi_paths(spec_text: str) -> List[str]:
+    """Extract normalized OpenAI endpoint prefixes from OpenAPI YAML/JSON spec text."""
+    discovered: List[str] = []
+    seen = set()
+
+    def _add_path(p: str):
+        p = p.strip().strip('"').strip("'")
+        if not p.startswith("/"):
+            return
+        if p.startswith("/v1/"):
+            p = p[3:]
+        # Keep static prefix up to first path parameter (e.g. /responses/{id}/compact -> /responses)
+        static = p.split("/{", 1)[0].rstrip("/")
+        if not static or static == "/":
+            return
+        if static not in seen:
+            seen.add(static)
+            discovered.append(static)
+
+    stripped = spec_text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(spec_text)
+            for p in (doc.get("paths") or {}).keys():
+                _add_path(str(p))
+            return discovered
+        except Exception:
+            pass
+
+    in_paths = False
+    for line in spec_text.splitlines():
+        if re.match(r"^paths:\s*$", line):
+            in_paths = True
+            continue
+        if in_paths:
+            if line and not line[0].isspace():
+                break
+            m = re.match(r"^\s{2}(/[^\s:]+):\s*$", line)
+            if m:
+                _add_path(m.group(1))
+    return discovered
+
+
+def _merge_known_endpoints(extra: List[str]) -> int:
+    added = 0
+    existing = set(_KNOWN_API_ENDPOINTS)
+    for ep in extra:
+        if ep and ep.startswith("/") and ep not in existing:
+            _KNOWN_API_ENDPOINTS.append(ep)
+            existing.add(ep)
+            added += 1
+    return added
+
+
+async def _load_cached_openai_endpoints(store) -> None:
+    global _OPENAI_ENDPOINTS_SYNCED_AT
+    if store is None:
+        return
+    try:
+        doc = await store.load_meta("openai_endpoints")
+    except Exception:
+        return
+    if isinstance(doc, dict):
+        eps = doc.get("endpoints")
+        if isinstance(eps, list):
+            _merge_known_endpoints([str(x) for x in eps])
+        _OPENAI_ENDPOINTS_SYNCED_AT = float(doc.get("synced_at") or 0.0)
+
+
+async def sync_openai_endpoints(store=None) -> Dict[str, Any]:
+    """Fetch latest OpenAI OpenAPI spec and merge any newly published endpoint prefixes."""
+    global _OPENAI_ENDPOINTS_SYNCED_AT, _OPENAI_ENDPOINTS_SYNC_ERROR
+    if not OPENAI_OPENAPI_SPEC_URL:
+        return {"ok": False, "error": "OPENAI_OPENAPI_SPEC_URL is empty", "count": len(_KNOWN_API_ENDPOINTS)}
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(OPENAI_OPENAPI_SPEC_URL)
+        if resp.status_code >= 400:
+            _OPENAI_ENDPOINTS_SYNC_ERROR = f"HTTP {resp.status_code}"
+            return {"ok": False, "error": _OPENAI_ENDPOINTS_SYNC_ERROR, "count": len(_KNOWN_API_ENDPOINTS)}
+        parsed = parse_openapi_paths(resp.text)
+        if not parsed:
+            _OPENAI_ENDPOINTS_SYNC_ERROR = "no endpoints parsed from spec"
+            return {"ok": False, "error": _OPENAI_ENDPOINTS_SYNC_ERROR, "count": len(_KNOWN_API_ENDPOINTS)}
+        added = _merge_known_endpoints(parsed)
+        _OPENAI_ENDPOINTS_SYNCED_AT = time.time()
+        _OPENAI_ENDPOINTS_SYNC_ERROR = ""
+        target_store = store or getattr(app.state, "store", None)
+        if target_store is not None:
+            try:
+                await target_store.save_meta("openai_endpoints", {
+                    "endpoints": _KNOWN_API_ENDPOINTS,
+                    "synced_at": _OPENAI_ENDPOINTS_SYNCED_AT,
+                })
+            except Exception as e:
+                print(f"[endpoints] cache save failed: {e}")
+        print(f"[endpoints] OpenAI spec synced: {len(_KNOWN_API_ENDPOINTS)} total (+{added} new)")
+        return {"ok": True, "added": added, "count": len(_KNOWN_API_ENDPOINTS), "synced_at": _OPENAI_ENDPOINTS_SYNCED_AT}
+    except Exception as e:
+        _OPENAI_ENDPOINTS_SYNC_ERROR = str(e)[:150]
+        return {"ok": False, "error": _OPENAI_ENDPOINTS_SYNC_ERROR, "count": len(_KNOWN_API_ENDPOINTS)}
+
+
+def build_upstream_candidates(base_url: str, raw_path: str, query: str = "") -> List[str]:
+    """Build ordered upstream URL candidates handling missing/duplicated /v1 and full endpoint URLs."""
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        return []
+    parsed = urlparse(base)
+    base_path = parsed.path.rstrip("/")
+
+    path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+
+    # Strip proxy auth query key if present
+    q_suffix = ""
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        if PROXY_API_KEY:
+            pairs = [(k, v) for k, v in pairs if not (k == "key" and v == PROXY_API_KEY)]
+        if pairs:
+            q_suffix = f"?{urlencode(pairs)}"
+
+    # If user pasted a full endpoint URL (e.g. .../v1/chat/completions) into site config, strip the endpoint suffix
+    for ep in _KNOWN_API_ENDPOINTS:
+        if base_path.endswith(ep) and (any(path == k or path.startswith(k + "/") or path == f"/v1{k}" for k in _KNOWN_API_ENDPOINTS)):
+            base = base[:-len(ep)].rstrip("/")
+            base_path = base_path[:-len(ep)].rstrip("/")
+            break
+
+    has_version_prefix = bool(
+        re.search(r"/(?:v\d+(?:alpha|beta)?|openai|compatible-mode/v\d+)$", base_path, re.I)
+    )
+
+    # Deduplicate overlapping base path (e.g. base=/api/v1 and path=/api/v1/chat/completions)
+    if base_path and (path == base_path or path.startswith(base_path + "/")):
+        path = path[len(base_path):] or ""
+    # Strip leading /v1 segment ONLY when exact segment (not /v1beta) and base already has a version/api segment
+    elif has_version_prefix and (path == "/v1" or path.startswith("/v1/")):
+        path = path[3:] or ""
+
+    direct_url = f"{base}{path}{q_suffix}"
+    is_known_ep = any(path == ep or path.startswith(ep + "/") for ep in _KNOWN_API_ENDPOINTS)
+    has_req_prefix = bool(re.match(r"^/(?:v\d+|api/|openai/)", path, re.I))
+
+    if not has_version_prefix and is_known_ep and not has_req_prefix:
+        v1_url = f"{base}/v1{path}{q_suffix}"
+        if not base_path:
+            # Bare domain (https://newsite.com): try /v1/... first, fall back to direct /... on 404/405
+            return [v1_url, direct_url]
+        # Non-versioned sub-path (e.g. https://site.com/api): try direct first, fall back to .../v1/...
+        return [direct_url, v1_url]
+
+    return [direct_url]
+
+
+def build_upstream_headers(
+    incoming: Request,
+    api_key: str,
+    site_id: Optional[str] = None,
+    upstream_url: str = "",
+    clean_path: str = "",
+) -> dict:
     h = {}
     for k, v in incoming.headers.items():
         kl = k.lower()
@@ -1405,10 +1813,36 @@ def build_upstream_headers(incoming: Request, api_key: str, site_id: Optional[st
         h[k] = v
     # Request uncompressed identity stream so upstream never sends zstd/br/gzip binary chunks into SSE
     h["Accept-Encoding"] = "identity"
-    if any(k.lower() == "x-api-key" for k in incoming.headers.keys()):
+
+    up_low = upstream_url.lower()
+    path_low = clean_path.lower()
+    is_anthropic = (
+        "anthropic.com" in up_low
+        or path_low.endswith("/messages")
+        or path_low.endswith("/messages/count_tokens")
+    )
+    is_gemini_native = (
+        "generativelanguage.googleapis.com" in up_low
+        and "/openai" not in up_low
+    )
+    client_used_x_api_key = any(k.lower() == "x-api-key" for k in incoming.headers.keys())
+    is_openai_path = any(
+        path_low == ep or path_low.startswith(ep + "/")
+        for ep in _KNOWN_API_ENDPOINTS
+        if ep not in ("/messages", "/messages/count_tokens")
+    )
+
+    if is_gemini_native:
+        h["x-goog-api-key"] = api_key
+    elif is_anthropic:
+        h["X-Api-Key"] = api_key
+        if "anthropic.com" in up_low and not any(k.lower() == "anthropic-version" for k in h):
+            h["anthropic-version"] = "2023-06-01"
+    elif client_used_x_api_key and not is_openai_path:
         h["X-Api-Key"] = api_key
     else:
         h["Authorization"] = f"Bearer {api_key}"
+
     referer, title = HTTP_REFERER, X_TITLE
     if site_id is not None:
         s = sites.get_site(site_id)
@@ -1437,11 +1871,18 @@ async def health():
         "keys_available": avail,
         "tokens_used_total": used,
         "tokens_capacity_total": cap,
+        "openai_endpoints_count": len(_KNOWN_API_ENDPOINTS),
+        "openai_endpoints_synced_at": _OPENAI_ENDPOINTS_SYNCED_AT,
         "store": pool.store.label if pool.store else "none",
         "store_ok": pool.store_ok,
         "store_error": pool.last_store_error,
         "pending_updates": pool.pending_count(),
     }
+
+
+@app.post("/endpoints/sync")
+async def endpoints_sync(_=Depends(check_proxy_auth)):
+    return await sync_openai_endpoints(getattr(app.state, "store", None))
 
 
 @app.get("/keys/status")
@@ -1468,46 +1909,98 @@ async def root():
     return "AI rotating proxy running. Use /v1/chat/completions with your PROXY_API_KEY."
 
 
+def _resolve_site_and_path(request: Request):
+    """Determine target site_id and normalized upstream path from X-Site header or /vN prefix."""
+    raw_path = request.url.path
+    site_ov = (request.headers.get("x-site") or "").strip()
+    site_id = None
+
+    # Only match /v1, /v2, ..., /v10 (not /v1beta, /v1alpha, etc.)
+    m = re.match(r"^/[vV](\d+)(/.*)?$", raw_path)
+    if m:
+        sid = "V" + m.group(1)
+        rest = m.group(2)
+        if rest is None and request.method == "GET" and not site_ov:
+            if sites.get_site(sid) is None:
+                return None, raw_path, JSONResponse(
+                    status_code=400,
+                    content={"error": f"unknown site '{sid}'. Use /sites in Telegram to list V1, V2, ..."},
+                )
+            return None, raw_path, JSONResponse({
+                "site": sid,
+                "upstream": sites.resolve(sid),
+                "hint": f"append an endpoint path, e.g. /v{sid[1:]}/chat/completions",
+            })
+        if not site_ov:
+            if sites.get_site(sid) is None:
+                return None, raw_path, JSONResponse(
+                    status_code=400,
+                    content={"error": f"unknown site '{sid}'. Use /sites in Telegram to list V1, V2, ..."},
+                )
+            site_id = sid
+        raw_path = rest or "/"
+
+    if site_ov:
+        site_id, base_url = sites.pick(site_ov)
+        if base_url is None:
+            return None, raw_path, JSONResponse(
+                status_code=400,
+                content={"error": f"unknown site '{site_ov}'. Use /sites in Telegram to list V1, V2, ..."},
+            )
+
+    if site_id is None:
+        site_id = sites.sites[0]["id"] if sites.sites else "V1"
+
+    if sites.resolve(site_id) is None:
+        return None, raw_path, JSONResponse(
+            status_code=400,
+            content={"error": f"unknown site '{site_id}'. Use /sites in Telegram to list V1, V2, ..."},
+        )
+
+    return site_id, raw_path, None
+
+
+def _choice_has_payload(c: dict, ignore_role: bool = False) -> bool:
+    """Return True if a chat/completion choice carries finish_reason, text, or non-empty delta."""
+    if not isinstance(c, dict):
+        return False
+    if c.get("finish_reason"):
+        return True
+    if c.get("text"):
+        return True
+    delta = c.get("delta")
+    if isinstance(delta, dict):
+        for k, v in delta.items():
+            if ignore_role and k == "role":
+                continue
+            if v is not None and v != "" and v != []:
+                return True
+    return False
+
+
+def _make_finish_chunk(last_id: str, last_model: str, finish_reason: str = "stop") -> bytes:
+    finish_chunk = {
+        "id": last_id,
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": last_model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(finish_chunk)}\n\n".encode("utf-8")
+
+
 async def proxy_request(request: Request):
     if pool.size == 0:
         raise HTTPException(status_code=500, detail="No API_KEYS configured on proxy")
 
     body = await request.body()
-    # Site selection, precedence: X-Site header > /vN path prefix.
-    # Strict mapping: /v1/... serves ONLY V1, /v2/... ONLY V2, etc.
-    raw_path = request.url.path
-    site_id = None
-    m = re.match(r"^/[vV](\d+)(/.*)$", raw_path)
-    if m:
-        sid = "V" + m.group(1)
-        if sites.get_site(sid) is None:
-            return JSONResponse(
-                status_code=400,
-                content={"error": f"unknown site '{sid}'. Use /sites in Telegram to list V1, V2, ..."})
-        site_id = sid
-        raw_path = m.group(2)
-    else:
-        m_bare = re.match(r"^/[vV](\d+)$", raw_path)
-        if m_bare:
-            sid = "V" + m_bare.group(1)
-            if sites.get_site(sid) is None:
-                return JSONResponse(
-                    status_code=400,
-                    content={"error": f"unknown site '{sid}'. Use /sites in Telegram to list V1, V2, ..."})
-            return JSONResponse({"site": sid, "upstream": sites.resolve(sid),
-                                 "hint": f"append an endpoint path, e.g. /v{sid[1:]}/chat/completions"})
-    site_ov = (request.headers.get("x-site") or "").strip()
-    if site_ov:
-        site_id, base_url = sites.pick(site_ov)
-        if base_url is None:
-            return JSONResponse(
-                status_code=400,
-                content={"error": f"unknown site '{site_ov}'. Use /sites in Telegram to list V1, V2, ..."})
-    # strip /v1 prefix handling: client calls /v1/chat/completions -> upstream same path
-    upstream_path = raw_path  # e.g. /v1/chat/completions
+    site_id, raw_path, early_resp = _resolve_site_and_path(request)
+    if early_resp is not None:
+        return early_resp
+
+    upstream_path = raw_path
     if request.url.query:
         upstream_path += f"?{request.url.query}"
-    suffix = upstream_path[len("/v1"):] if upstream_path.startswith("/v1") else upstream_path
 
     params_note = f"{request.method} {upstream_path}"
     last_error: Optional[str] = None
@@ -1516,274 +2009,438 @@ async def proxy_request(request: Request):
     tried = 0
     # Retry only across keys that belong to this site. A one-key site must
     # not hammer the same key 30 times when the provider says 402/429.
-    site_key_count = sum(1 for k in pool.keys if site_id is None or k.site == site_id)
+    site_key_count = sum(1 for k in pool.keys if k.site == site_id)
     max_tries = max(1, min(MAX_RETRIES_PER_REQUEST, site_key_count))
     want_stream = _wants_stream(request, body)
     tried_keys: set = set()
 
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SEC) as client:
-        while tried < max_tries:
-            # Strict per-path mapping: this request serves ONLY site_id.
-            sid = site_id
-            ks = await pool.next_key(sid, skip=tried_keys)
-            if ks is None:
-                if tried and last_error:
-                    return JSONResponse(
-                        status_code=last_status,
-                        content={"error": last_text or last_error, "proxy_note": params_note})
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"No usable keys for site {sid}. Budgets full, disabled, or none assigned.",
-                )
-            tried += 1
-            tried_keys.add(ks.key)
-            upstream_url = f"{sites.resolve(sid)}{suffix}"
-            headers = build_upstream_headers(request, ks.key, sid)
-            timeout = site_timeout(sid)
+    clean_path = raw_path.rstrip("/")
+    is_inference = any(
+        clean_path.endswith(ep)
+        for ep in (
+            "/chat/completions",
+            "/completions",
+            "/embeddings",
+            "/images/generations",
+            "/images/edits",
+            "/images/variations",
+            "/videos",
+            "/videos/generations",
+            "/audio/transcriptions",
+            "/audio/translations",
+            "/audio/speech",
+            "/messages",
+            "/responses",
+            "/responses/compact",
+            "/moderations",
+            ":generateContent",
+            ":streamGenerateContent",
+        )
+    )
+    is_chat_stream = clean_path.endswith("/chat/completions") or clean_path.endswith("/completions")
 
-            clean_path = upstream_path.split("?")[0].rstrip("/")
-            is_inference = any(
-                clean_path.endswith(ep)
-                for ep in (
-                    "/chat/completions",
-                    "/completions",
-                    "/embeddings",
-                    "/images/generations",
-                    "/audio/transcriptions",
-                    "/messages",
+    while tried < max_tries:
+        sid = site_id
+        ks = await pool.next_key(sid, skip=tried_keys, reserve_rpm=is_inference)
+        if ks is None:
+            if tried and last_error:
+                return JSONResponse(
+                    status_code=last_status,
+                    content={"error": last_text or last_error, "proxy_note": params_note})
+            rpm_wait = await pool.min_rpm_wait(sid)
+            if rpm_wait is not None:
+                wait_s = max(1, math.ceil(rpm_wait))
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": str(wait_s)},
+                    content={
+                        "error": f"All usable keys for site {sid} hit their req/min limit. Retry after {wait_s}s.",
+                        "proxy_note": params_note,
+                    },
                 )
+            raise HTTPException(
+                status_code=503,
+                detail=f"No usable keys for site {sid}. Budgets full, disabled, or none assigned.",
             )
+        tried += 1
+        tried_keys.add(ks.key)
+        base_url = sites.resolve(sid) or ""
+        url_candidates = build_upstream_candidates(base_url, raw_path, request.url.query)
+        timeout = site_timeout(sid)
 
-            if want_stream:
-                body_out = body
-                client_wanted_usage = False
-                if clean_path.endswith("/chat/completions") or clean_path.endswith("/completions"):
-                    try:
-                        payload = json.loads(body) if body else {}
-                        if isinstance(payload, dict):
-                            so = payload.get("stream_options")
-                            if isinstance(so, dict) and so.get("include_usage"):
-                                client_wanted_usage = True
-                            if not isinstance(so, dict):
-                                payload["stream_options"] = {"include_usage": True}
-                                body_out = json.dumps(payload).encode()
-                            elif "include_usage" not in so:
-                                so["include_usage"] = True
-                                payload["stream_options"] = so
-                                body_out = json.dumps(payload).encode()
-                    except Exception:
-                        body_out = body
-                sclient = httpx.AsyncClient(timeout=timeout)
+        if want_stream:
+            body_out = body
+            client_wanted_usage = False
+            req_model = ""
+            if is_chat_stream:
                 try:
-                    sreq = sclient.build_request(request.method, upstream_url, content=body_out, headers=headers)
-                    sresp = await sclient.send(sreq, stream=True)
-                except httpx.RequestError as e:
-                    await sclient.aclose()
-                    last_error = f"network error with {ks.masked}: {e}"
-                    await pool.mark_failed(ks)
-                    continue
-                if sresp.status_code >= 400:
-                    raw = await sresp.aread()
-                    await sresp.aclose()
-                    await sclient.aclose()
-                    try:
-                        text = raw[:2000].decode("utf-8", errors="replace")
-                    except Exception:
-                        text = ""
-                    last_error = f"{ks.masked} -> {sresp.status_code}: {text[:300]}"
-                    last_text = text
-                    last_status = sresp.status_code
-                    ex_reason = check_exhausted(sresp.status_code, text)
-                    if ex_reason:
-                        await pool.mark_exhausted(ks, reason=ex_reason)
-                    elif sresp.status_code == 429:
-                        retry_sec = _parse_retry_after(sresp.headers)
-                        await pool.mark_rate_limited(ks, retry_sec)
-                    else:
-                        await pool.mark_failed(ks)
-                    if _retryable(sresp.status_code, text):
-                        continue
-                    return JSONResponse(status_code=sresp.status_code,
-                                        content={"error": text, "proxy_note": params_note})
-                await pool.mark_success(ks, is_inference=is_inference)
+                    payload = json.loads(body) if body else {}
+                    if isinstance(payload, dict):
+                        req_model = str(payload.get("model") or "")
+                        so = payload.get("stream_options")
+                        if isinstance(so, dict) and so.get("include_usage"):
+                            client_wanted_usage = True
+                        if not isinstance(so, dict):
+                            payload["stream_options"] = {"include_usage": True}
+                            body_out = json.dumps(payload).encode()
+                        elif "include_usage" not in so:
+                            so["include_usage"] = True
+                            payload["stream_options"] = so
+                            body_out = json.dumps(payload).encode()
+                except Exception:
+                    body_out = body
 
-                async def gen(_r=sresp, _c=sclient, _k=ks, _b=body_out, _want_usage=client_wanted_usage):
-                    buf = bytearray()
-                    line_buf = ""
-                    saw_finish = False
-                    last_id = "chatcmpl"
-                    last_model = ""
-                    done_seen = False
-
-                    # Stream decompression fallback if upstream ignores identity and forces gzip/deflate
-                    ce = (_r.headers.get("content-encoding") or "").lower()
-                    decompressor = None
-                    if "gzip" in ce:
-                        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    elif "deflate" in ce:
-                        decompressor = zlib.decompressobj()
-
-                    try:
-                        async for chunk in _r.aiter_bytes():
-                            buf.extend(chunk)
-                            if decompressor is not None:
-                                try:
-                                    chunk = decompressor.decompress(chunk)
-                                except Exception as e:
-                                    print(f"[stream] decompression error: {e}")
+            sresp = None
+            body_sent = body_out
+            net_err: Optional[str] = None
+            stream_timeout = httpx.Timeout(connect=15.0, read=max(float(timeout), 300.0), write=30.0, pool=15.0)
+            for idx, upstream_url in enumerate(url_candidates):
+                headers = build_upstream_headers(request, ks.key, sid, upstream_url=upstream_url, clean_path=clean_path)
+                # Try with stream_options; if upstream rejects it (400/422), retry once with original body
+                payload_attempts = [body_out] if body_out == body else [body_out, body]
+                for pidx, attempt_body in enumerate(payload_attempts):
+                    for sock_try in range(2):
+                        sclient = await site_clients.get(sid)
+                        try:
                             try:
-                                text_chunk = chunk.decode("utf-8", errors="replace")
-                            except Exception:
-                                yield chunk
+                                sreq = sclient.build_request(
+                                    request.method, upstream_url, content=attempt_body,
+                                    headers=headers, timeout=stream_timeout,
+                                )
+                            except TypeError:
+                                sreq = sclient.build_request(
+                                    request.method, upstream_url, content=attempt_body, headers=headers,
+                                )
+                            sresp = await sclient.send(sreq, stream=True)
+                            body_sent = attempt_body
+                            break
+                        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as e:
+                            net_err = f"network error with {ks.masked}: {e}"
+                            sresp = None
+                            await site_clients.reset(sid)
+                            if sock_try == 0:
                                 continue
+                            break
+                        except httpx.RequestError as e:
+                            net_err = f"network error with {ks.masked}: {e}"
+                            sresp = None
+                            break
+                    if sresp is None:
+                        break
+                    if sresp.status_code in (400, 422) and pidx + 1 < len(payload_attempts):
+                        await sresp.aread()
+                        await sresp.aclose()
+                        sresp = None
+                        continue
+                    break
+                if sresp is None:
+                    break
+                if sresp.status_code in (404, 405) and idx + 1 < len(url_candidates):
+                    await sresp.aread()
+                    await sresp.aclose()
+                    sresp = None
+                    continue
+                break
 
-                            line_buf += text_chunk
-                            while "\n" in line_buf:
-                                line, line_buf = line_buf.split("\n", 1)
-                                stripped = line.strip()
+            if sresp is None:
+                last_error = net_err or f"network error with {ks.masked}"
+                await pool.mark_failed(ks)
+                continue
 
-                                if not stripped:
-                                    yield b"\n"
-                                    continue
+            if sresp.status_code >= 400:
+                raw = await sresp.aread()
+                await sresp.aclose()
+                try:
+                    text = raw[:2000].decode("utf-8", errors="replace")
+                except Exception:
+                    text = ""
+                last_error = f"{ks.masked} -> {sresp.status_code}: {text[:300]}"
+                last_text = text
+                last_status = sresp.status_code
+                ex_reason = check_exhausted(sresp.status_code, text)
+                if ex_reason:
+                    await pool.mark_exhausted(ks, reason=ex_reason)
+                elif sresp.status_code == 429:
+                    retry_sec = _parse_retry_after(sresp.headers)
+                    await pool.mark_rate_limited(ks, retry_sec)
+                else:
+                    await pool.mark_failed(ks)
+                if _retryable(sresp.status_code, text):
+                    continue
+                return JSONResponse(status_code=sresp.status_code,
+                                    content={"error": text, "proxy_note": params_note})
+            await pool.mark_success(ks, is_inference=is_inference)
 
-                                if stripped == "data: [DONE]":
-                                    done_seen = True
-                                    if not saw_finish:
-                                        finish_chunk = {
-                                            "id": last_id,
-                                            "object": "chat.completion.chunk",
-                                            "created": int(time.time()),
-                                            "model": last_model,
-                                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                                        }
-                                        yield f"data: {json.dumps(finish_chunk)}\n\n".encode("utf-8")
-                                        saw_finish = True
-                                    yield b"data: [DONE]\n\n"
-                                    continue
+            async def gen(
+                _r=sresp,
+                _k=ks,
+                _b=body_sent,
+                _want_usage=client_wanted_usage,
+                _chat_stream=is_chat_stream,
+                _req_model=req_model,
+            ):
+                buf = bytearray()
+                line_buf = ""
+                saw_finish = False
+                saw_tool_calls = False
+                last_id = "chatcmpl"
+                last_model = _req_model
+                done_seen = False
 
-                                if stripped.startswith("data: "):
-                                    payload_str = stripped[6:].strip()
-                                    try:
-                                        d = json.loads(payload_str)
-                                    except Exception:
-                                        yield (line + "\n").encode("utf-8")
+                # Stream decompression fallback if upstream ignores identity and forces gzip/deflate
+                ce = (_r.headers.get("content-encoding") or "").lower()
+                decompressor = None
+                if "gzip" in ce:
+                    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                elif "deflate" in ce:
+                    decompressor = zlib.decompressobj()
+                utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+                def _process_chat_line(line: str) -> List[bytes]:
+                    nonlocal saw_finish, saw_tool_calls, last_id, last_model, done_seen
+                    stripped = line.strip()
+                    if not stripped:
+                        return [b"\n"]
+
+                    if stripped.startswith("data:"):
+                        payload_str = stripped[5:].strip()
+                        if payload_str == "[DONE]":
+                            if done_seen:
+                                return []
+                            out: List[bytes] = []
+                            if not saw_finish:
+                                out.append(_make_finish_chunk(
+                                    last_id,
+                                    last_model,
+                                    "tool_calls" if saw_tool_calls else "stop",
+                                ))
+                                saw_finish = True
+                            done_seen = True
+                            out.append(b"data: [DONE]\n\n")
+                            return out
+
+                        try:
+                            d = json.loads(payload_str)
+                        except Exception:
+                            return [(line + "\n").encode("utf-8")]
+
+                        if isinstance(d, dict):
+                            if d.get("id"):
+                                last_id = d["id"]
+                            if d.get("model"):
+                                last_model = d["model"]
+
+                            choices = d.get("choices")
+                            usage_val = d.get("usage")
+                            has_real_usage = isinstance(usage_val, dict) and bool(usage_val)
+
+                            if isinstance(choices, list):
+                                chunk_has_finish = False
+                                chunk_has_payload = False
+                                for ch in choices:
+                                    if not isinstance(ch, dict):
                                         continue
+                                    if ch.get("finish_reason"):
+                                        chunk_has_finish = True
+                                    delta = ch.get("delta")
+                                    if isinstance(delta, dict) and (
+                                        delta.get("tool_calls") or delta.get("function_call")
+                                    ):
+                                        saw_tool_calls = True
+                                    if _choice_has_payload(ch, ignore_role=saw_finish):
+                                        chunk_has_payload = True
 
-                                    if isinstance(d, dict):
-                                        if d.get("id"):
-                                            last_id = d["id"]
-                                        if d.get("model"):
-                                            last_model = d["model"]
+                                if has_real_usage:
+                                    if chunk_has_payload:
+                                        # Upstream sent finish_reason/content AND usage in the same chunk:
+                                        # preserve choices intact, then optionally emit a clean usage chunk.
+                                        if chunk_has_finish:
+                                            saw_finish = True
+                                        d_choices = {k: v for k, v in d.items() if k != "usage"}
+                                        out_chunks = [f"data: {json.dumps(d_choices)}\n\n".encode("utf-8")]
+                                        if _want_usage:
+                                            d_usage = dict(d)
+                                            d_usage["choices"] = []
+                                            out_chunks.append(f"data: {json.dumps(d_usage)}\n\n".encode("utf-8"))
+                                        return out_chunks
+                                    if not _want_usage:
+                                        return []
+                                    d["choices"] = []
+                                    return [f"data: {json.dumps(d)}\n\n".encode("utf-8")]
 
-                                        choices = d.get("choices")
-                                        has_usage = "usage" in d
+                                if "usage" in d and usage_val is None:
+                                    d.pop("usage", None)
 
-                                        if isinstance(choices, list):
-                                            for ch in choices:
-                                                if isinstance(ch, dict) and ch.get("finish_reason"):
-                                                    saw_finish = True
+                                if saw_finish and choices and not chunk_has_payload:
+                                    return []
 
-                                            # Upstream usage chunk: sanitize choices to [] per OpenAI spec
-                                            # so a trailing empty choice does not overwrite finish_reason
-                                            if has_usage:
-                                                if not _want_usage:
-                                                    continue
-                                                d["choices"] = []
-                                                yield f"data: {json.dumps(d)}\n\n".encode("utf-8")
-                                                continue
-                                            elif choices and saw_finish and all(
-                                                isinstance(c, dict)
-                                                and not c.get("finish_reason")
-                                                and not c.get("delta", {}).get("content")
-                                                and not c.get("delta", {}).get("reasoning_content")
-                                                for c in choices
-                                            ):
-                                                continue
+                                if chunk_has_finish:
+                                    saw_finish = True
+                                return [f"data: {json.dumps(d)}\n\n".encode("utf-8")]
 
-                                        if has_usage and not _want_usage:
-                                            continue
+                            if has_real_usage and not _want_usage:
+                                return []
+                            if "usage" in d and usage_val is None:
+                                d.pop("usage", None)
+                            return [f"data: {json.dumps(d)}\n\n".encode("utf-8")]
 
-                                        yield f"data: {json.dumps(d)}\n\n".encode("utf-8")
-                                        continue
+                    return [(line + "\n").encode("utf-8")]
 
-                                yield (line + "\n").encode("utf-8")
+                try:
+                    async for chunk in _r.aiter_bytes():
+                        if decompressor is not None:
+                            try:
+                                chunk = decompressor.decompress(chunk)
+                            except Exception as e:
+                                print(f"[stream] decompression error: {e}")
+                        if chunk:
+                            buf.extend(chunk)
+                        if not _chat_stream:
+                            if chunk:
+                                yield chunk
+                            continue
+
+                        line_buf += utf8_decoder.decode(chunk, final=False)
+                        while "\n" in line_buf:
+                            line, line_buf = line_buf.split("\n", 1)
+                            for out_b in _process_chat_line(line):
+                                yield out_b
+
+                    if decompressor is not None:
+                        try:
+                            tail = decompressor.flush()
+                        except Exception:
+                            tail = b""
+                        if tail:
+                            buf.extend(tail)
+                            if not _chat_stream:
+                                yield tail
+                            else:
+                                line_buf += utf8_decoder.decode(tail, final=False)
+
+                    if _chat_stream:
+                        line_buf += utf8_decoder.decode(b"", final=True)
+                        while "\n" in line_buf:
+                            line, line_buf = line_buf.split("\n", 1)
+                            for out_b in _process_chat_line(line):
+                                yield out_b
 
                         if line_buf.strip():
-                            yield (line_buf + "\n").encode("utf-8")
+                            for out_b in _process_chat_line(line_buf):
+                                yield out_b
 
                         if not saw_finish:
-                            finish_chunk = {
-                                "id": last_id,
-                                "object": "chat.completion.chunk",
-                                "created": int(time.time()),
-                                "model": last_model,
-                                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                            }
-                            yield f"data: {json.dumps(finish_chunk)}\n\n".encode("utf-8")
+                            yield _make_finish_chunk(
+                                last_id,
+                                last_model,
+                                "tool_calls" if saw_tool_calls else "stop",
+                            )
                             saw_finish = True
 
                         if not done_seen:
                             yield b"data: [DONE]\n\n"
-                    finally:
-                        try:
-                            await _r.aclose()
-                        finally:
-                            await _c.aclose()
-                        try:
-                            await pool.add_usage(_k, *count_stream_tokens(_b, bytes(buf)))
-                        except Exception as e:
-                            print(f"[usage] stream count error for {_k.masked}: {e}")
+                finally:
+                    await _r.aclose()
+                    try:
+                        await pool.add_usage(_k, *count_stream_tokens(_b, bytes(buf)))
+                    except Exception as e:
+                        print(f"[usage] stream count error for {_k.masked}: {e}")
 
-                return StreamingResponse(gen(), status_code=sresp.status_code,
-                                        media_type="text/event-stream")
+            return StreamingResponse(
+                gen(),
+                status_code=sresp.status_code,
+                media_type="text/event-stream" if is_chat_stream else (sresp.headers.get("content-type") or "text/event-stream"),
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
-            try:
-                resp = await client.request(
-                    request.method,
-                    upstream_url,
-                    content=body,
-                    headers=headers,
-                    timeout=timeout,
+        resp = None
+        net_err = None
+        req_timeout = httpx.Timeout(connect=15.0, read=float(timeout), write=30.0, pool=15.0)
+        for idx, upstream_url in enumerate(url_candidates):
+            headers = build_upstream_headers(request, ks.key, sid, upstream_url=upstream_url, clean_path=clean_path)
+            for sock_try in range(2):
+                client = await site_clients.get(sid)
+                try:
+                    resp = await client.request(
+                        request.method,
+                        upstream_url,
+                        content=body,
+                        headers=headers,
+                        timeout=req_timeout,
+                    )
+                    break
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as e:
+                    net_err = f"network error with {ks.masked}: {e}"
+                    resp = None
+                    await site_clients.reset(sid)
+                    if sock_try == 0:
+                        continue
+                    break
+                except httpx.RequestError as e:
+                    net_err = f"network error with {ks.masked}: {e}"
+                    resp = None
+                    break
+            if resp is None:
+                break
+            if resp.status_code in (404, 405) and idx + 1 < len(url_candidates):
+                continue
+            break
+
+        if resp is None:
+            last_error = net_err or f"network error with {ks.masked}"
+            await pool.mark_failed(ks)
+            continue
+
+        if resp.status_code < 400:
+            ct = (resp.headers.get("content-type") or "").lower()
+            if resp.content and "json" not in ct and not resp.content.lstrip().startswith((b"{", b"[")):
+                await pool.mark_success(ks, *count_tokens(body, resp.content, None), is_inference=is_inference)
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type"),
                 )
-            except httpx.RequestError as e:
-                last_error = f"network error with {ks.masked}: {e}"
-                await pool.mark_failed(ks)
-                continue
-
-            if resp.status_code < 400:
-                data = resp.json() if resp.content else {}
-                if isinstance(data, dict):
-                    choices = data.get("choices")
-                    if isinstance(choices, list):
-                        for c in choices:
-                            if isinstance(c, dict):
-                                msg = c.get("message")
-                                if isinstance(msg, dict):
-                                    if not msg.get("content") and msg.get("reasoning_content"):
-                                        msg["content"] = msg["reasoning_content"]
-                await pool.mark_success(ks, *count_tokens(body, resp.content, data), is_inference=is_inference)
-                return JSONResponse(status_code=resp.status_code, content=data)
-
             try:
-                text = resp.text[:2000]
+                data = resp.json() if resp.content else {}
             except Exception:
-                text = ""
-            last_error = f"{ks.masked} -> {resp.status_code}: {text[:300]}"
-            last_text = text
-            last_status = resp.status_code
-            ex_reason = check_exhausted(resp.status_code, text)
-            if ex_reason:
-                await pool.mark_exhausted(ks, reason=ex_reason)
-            elif resp.status_code == 429:
-                retry_sec = _parse_retry_after(resp.headers)
-                await pool.mark_rate_limited(ks, retry_sec)
-            else:
-                await pool.mark_failed(ks)
+                await pool.mark_success(ks, *count_tokens(body, resp.content, None), is_inference=is_inference)
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type"),
+                )
+            if isinstance(data, dict):
+                choices = data.get("choices")
+                if isinstance(choices, list):
+                    for c in choices:
+                        if isinstance(c, dict):
+                            msg = c.get("message")
+                            if isinstance(msg, dict):
+                                if not msg.get("content") and msg.get("reasoning_content"):
+                                    msg["content"] = msg["reasoning_content"]
+            await pool.mark_success(ks, *count_tokens(body, resp.content, data), is_inference=is_inference)
+            return JSONResponse(status_code=resp.status_code, content=data)
 
-            if _retryable(resp.status_code, text):
-                continue
+        try:
+            text = resp.text[:2000]
+        except Exception:
+            text = ""
+        last_error = f"{ks.masked} -> {resp.status_code}: {text[:300]}"
+        last_text = text
+        last_status = resp.status_code
+        ex_reason = check_exhausted(resp.status_code, text)
+        if ex_reason:
+            await pool.mark_exhausted(ks, reason=ex_reason)
+        elif resp.status_code == 429:
+            retry_sec = _parse_retry_after(resp.headers)
+            await pool.mark_rate_limited(ks, retry_sec)
+        else:
+            await pool.mark_failed(ks)
 
-            return JSONResponse(status_code=resp.status_code, content={"error": text, "proxy_note": params_note})
+        if _retryable(resp.status_code, text):
+            continue
+
+        return JSONResponse(status_code=resp.status_code, content={"error": text, "proxy_note": params_note})
 
     return JSONResponse(status_code=last_status,
                         content={"error": last_text or last_error or "All keys failed",
@@ -1795,10 +2452,21 @@ for n in range(1, SiteManager.MAX_SITES + 1):
     for ep in [
         "/chat/completions",
         "/completions",
+        "/responses",
+        "/responses/compact",
+        "/responses/input_tokens",
+        "/conversations",
         "/embeddings",
         "/images/generations",
+        "/images/edits",
+        "/images/variations",
+        "/videos",
+        "/videos/generations",
         "/audio/transcriptions",
+        "/audio/translations",
         "/audio/speech",
+        "/moderations",
+        "/messages",
     ]:
         app.add_api_route(f"/v{n}{ep}", proxy_request, methods=["POST"], dependencies=[Depends(check_proxy_auth)])
         app.add_api_route(f"/V{n}{ep}", proxy_request, methods=["POST"], dependencies=[Depends(check_proxy_auth)])
@@ -1807,12 +2475,14 @@ for n in range(1, SiteManager.MAX_SITES + 1):
     app.add_api_route(f"/v{n}", proxy_request, methods=["GET"], dependencies=[Depends(check_proxy_auth)])
     app.add_api_route(f"/V{n}", proxy_request, methods=["GET"], dependencies=[Depends(check_proxy_auth)])
 
-# Generic catch-all path mapping for all sites V1..V10
+# Generic catch-all path mapping for all sites V1..V10 and unprefixed paths (e.g. /chat/completions, /v1beta/...)
 app.add_api_route("/v{site}/{full_path:path}", proxy_request, methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                   dependencies=[Depends(check_proxy_auth)])
-app.add_api_route("/v{site}", proxy_request, methods=["GET"],
+app.add_api_route("/v{site}", proxy_request, methods=["GET", "POST"],
                   dependencies=[Depends(check_proxy_auth)])
 app.add_api_route("/V{site}/{full_path:path}", proxy_request, methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                   dependencies=[Depends(check_proxy_auth)])
-app.add_api_route("/V{site}", proxy_request, methods=["GET"],
+app.add_api_route("/V{site}", proxy_request, methods=["GET", "POST"],
+                  dependencies=[Depends(check_proxy_auth)])
+app.add_api_route("/{full_path:path}", proxy_request, methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                   dependencies=[Depends(check_proxy_auth)])

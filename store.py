@@ -101,7 +101,8 @@ class FileStore:
 
     async def update_key(self, key: str, tokens: int = 0, cached: int = 0, success: int = 0,
                          fails: int = 0, reqs: int = 0, disabled: Optional[bool] = None,
-                         token_limit: Optional[int] = None, req_limit: Optional[int] = None):
+                         token_limit: Optional[int] = None, req_limit: Optional[int] = None,
+                         rpm_limit: Optional[int] = None):
         return False  # counters live in memory in file mode
 
     async def reset_usage(self, site_id: Optional[str] = None):
@@ -178,6 +179,7 @@ class MongoStore:
                 "fails": int(d.get("fails", 0)),
                 "req_used": int(d.get("req_used", 0)),
                 "req_limit": int(d.get("req_limit", 0)),
+                "rpm_limit": int(d.get("rpm_limit", 0)),
                 "token_limit": int(d.get("token_limit", 0)),
                 "disabled": bool(d.get("disabled", False)),
             })
@@ -190,7 +192,7 @@ class MongoStore:
             await self.col.update_one(
                 {"_id": k},
                 {"$setOnInsert": {"tokens_used": 0, "cached_tokens": 0, "success": 0,
-                                  "fails": 0, "req_used": 0, "req_limit": 0,
+                                  "fails": 0, "req_used": 0, "req_limit": 0, "rpm_limit": 0,
                                   "token_limit": 0, "disabled": False},
                  "$set": {"order": item["order"], "site": item["site"]}},
                 upsert=True,
@@ -201,7 +203,8 @@ class MongoStore:
 
     async def update_key(self, key: str, tokens: int = 0, cached: int = 0, success: int = 0,
                          fails: int = 0, reqs: int = 0, disabled: Optional[bool] = None,
-                         token_limit: Optional[int] = None, req_limit: Optional[int] = None):
+                         token_limit: Optional[int] = None, req_limit: Optional[int] = None,
+                         rpm_limit: Optional[int] = None):
         inc = {}
         if tokens:
             inc["tokens_used"] = tokens
@@ -223,6 +226,8 @@ class MongoStore:
             setters["token_limit"] = token_limit
         if req_limit is not None:
             setters["req_limit"] = req_limit
+        if rpm_limit is not None:
+            setters["rpm_limit"] = rpm_limit
         if setters:
             update["$set"] = setters
         if not update:
