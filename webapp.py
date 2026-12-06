@@ -169,22 +169,23 @@ DASHBOARD_HTML = """<!doctype html>
 
     <section id="tab-settings" class="tab-panel hidden">
       <div class="card">
-        <strong>Runtime &amp; Domain</strong>
+        <strong>Runtime &amp; Ports</strong>
         <div class="muted" style="margin-top:8px;">Domain URL: <span id="setDomain" class="mono">-</span></div>
-        <div class="muted" style="margin-top:6px;">Active Port: <span id="setPort" class="mono">-</span></div>
+        <div class="muted" style="margin-top:6px;">API Proxy Port: <span id="setPort" class="mono">-</span></div>
+        <div class="muted" style="margin-top:6px;">WebApp Dashboard Port: <span id="setWebappPort" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">Storage: <span id="setStore" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">OpenAI Endpoints: <span id="setEndpoints" class="mono">-</span></div>
       </div>
 
       <div class="card">
         <div class="row" style="margin-bottom:8px;">
-          <strong>Port Configuration (.env)</strong>
+          <strong>WebApp Port (WEBAPP_PORT in .env)</strong>
           <button class="btn sm" onclick="scanFreePorts()">🔍 Find Free Ports</button>
         </div>
         <div class="form-row">
-          <label>Set Port (1–65535 or <code>auto</code>) — saved to .env for next restart</label>
+          <label>Set dedicated WebApp port (1–65535, <code>auto</code>, or <code>off</code> to share API port)</label>
           <div class="row-nowrap">
-            <input id="portInput" placeholder="8000 or auto" />
+            <input id="portInput" placeholder="8080, auto, or off" />
             <button class="btn primary" onclick="savePort()">Save</button>
           </div>
         </div>
@@ -365,15 +366,17 @@ def register_webapp_routes(
 
     @app.post("/webapp/api/keys/add")
     async def webapp_add_key(request: Request, _=Depends(check_webapp_auth)):
+        import re
         body = await request.json()
-        key = str(body.get("key") or "").strip()
+        raw_key = str(body.get("key") or "").strip()
         site = sites.norm(str(body.get("site") or "V1"))
-        if not key:
-            raise HTTPException(status_code=400, detail="Key is required")
-        ok = await pool.add_key(key, site)
-        if not ok:
-            raise HTTPException(status_code=400, detail="Key already exists")
-        return {"ok": True}
+        items = [k for k in re.split(r"[\s,;]+", raw_key) if k]
+        if not items:
+            raise HTTPException(status_code=400, detail="At least one key is required")
+        added, dups = await pool.add_keys(items, site=site)
+        if not added:
+            raise HTTPException(status_code=400, detail="All provided keys already exist")
+        return {"ok": True, "added": len(added), "duplicates": len(dups)}
 
     @app.post("/webapp/api/keys/toggle")
     async def webapp_toggle_key(request: Request, _=Depends(check_webapp_auth)):

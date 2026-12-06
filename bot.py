@@ -124,12 +124,12 @@ COMMAND_MENU = [
     ("sitetimeout", "Site timeout: /sitetimeout <V1> <sec>"),
     ("siteheaders", "Site headers: /siteheaders <V1> <ref> <title>"),
     ("siterm", "Remove website: /siterm <V1>"),
-    ("add", "Add a key: /add <key> [V1]"),
+    ("add", "Add keys: /add [V1] key1, key2, ..."),
     ("limit", "Token budget per key: /limit <num> <n>"),
     ("reqlimit", "Request budget per key: /reqlimit <num> <n>"),
     ("reqmin", "Req/min limit per key: /reqmin <num> <rpm>"),
     ("syncendpoints", "Sync OpenAI endpoints now"),
-    ("port", "Check free ports or set PORT"),
+    ("port", "Check free ports or set WebApp port"),
     ("rm", "Remove a key: /rm <num>"),
     ("enable", "Re-enable a key: /enable <num>"),
     ("disable", "Take a key offline: /disable <num>"),
@@ -161,9 +161,9 @@ HELP_TEXT = (
     "/siteheaders &lt;V1..V10&gt; &lt;ref&gt; &lt;title&gt; – custom headers\n"
     "/siterm &lt;V1..V10&gt; – remove website slot\n"
     "/syncendpoints – update OpenAI endpoint list from OpenAPI spec\n"
-    "/port <code>[port|auto]</code> – check free ports or save PORT to .env</blockquote>\n\n"
+    "/port <code>[port|auto|off]</code> – check free ports or set WEBAPP_PORT in .env</blockquote>\n\n"
     "<blockquote expandable>🔑 <b>Keys Management:</b>\n"
-    "/add &lt;key&gt; <code>[V1..V10]</code> – add key to a website\n"
+    "/add <code>[V1..V10]</code> &lt;key1, key2, …&gt; – add one or many keys\n"
     "/limit &lt;num&gt; &lt;tokens&gt; – token budget (<code>0</code>/<code>off</code> = unlimited)\n"
     "/reqlimit &lt;num&gt; &lt;n&gt; – request budget (<code>0</code>/<code>off</code> = unlimited)\n"
     "/reqmin &lt;num&gt; &lt;rpm&gt; – req/min cap (<code>0</code>/<code>off</code> = unlimited)\n"
@@ -180,12 +180,12 @@ HELP_TEXT = (
 def webapp_url() -> str:
     try:
         import app as appmod
+        if hasattr(appmod, "get_webapp_url"):
+            return appmod.get_webapp_url()
         domain = appmod.get_domain_url()
+        return f"{domain}/webapp" if domain.startswith("https://") else ""
     except Exception:
-        domain = ""
-    if domain.startswith("https://"):
-        return f"{domain}/webapp"
-    return ""
+        return ""
 
 
 def main_keyboard() -> InlineKeyboardMarkup:
@@ -836,10 +836,12 @@ def render_config(pool=None) -> str:
     domain = appmod.get_domain_url()
     domain_line = f"domain url: <code>{_h(domain)}</code>\n" if domain else "domain url: <code>unset</code> (set <code>DOMAIN_URL</code> in .env)\n"
     port_num = appmod.get_active_port() if hasattr(appmod, "get_active_port") else os.getenv("PORT", "8000")
+    wa_port = appmod.get_active_webapp_port() if hasattr(appmod, "get_active_webapp_port") else port_num
+    wa_mode = "dedicated" if os.getenv("WEBAPP_ACTIVE_PORT") else "shared with API"
     return (
         "⚙️ <b>Configuration (V1–V10)</b>\n"
         f"{domain_line}"
-        f"port: <code>{_h(port_num)}</code>\n"
+        f"api port: <code>{_h(port_num)}</code> · webapp port: <code>{_h(wa_port)}</code> ({wa_mode})\n"
         "mode: isolated paths per site — /v1→V1 … /v10→V10 (X-Site overrides)\n"
         f"<blockquote expandable><b>websites:</b>\n{sites_txt}</blockquote>\n"
         f"<blockquote>token budget/key: <code>{appmod.MAX_TOKENS_PER_KEY}</code> (0 = unlimited)\n"
@@ -1174,30 +1176,85 @@ async def cmd_config(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(render_config(ctx.bot_data["pool"]), parse_mode=ParseMode.HTML)
 
 
+def parse_add_args(text: str, default_site: str = "V1", max_sites: int = 10) -> tuple:
+    """Parse '/add [V2] key1, key2, ...' or '/add key1, key2 [V2]' into (site, keys, error)."""
+    body = re.sub(r"^/add(?:@\S+)?\s*", "", (text or "").strip(), count=1, flags=re.I)
+    tokens = [t for t in re.split(r"[\s,;]+", body) if t]
+    if not tokens:
+        return default_site, [], None
+
+    def _site_tok(tok: str):
+        m = re.match(r"^[vV](\d+)$", tok)
+        if not m:
+            return None
+        n = int(m.group(1))
+        return f"V{n}" if 1 <= n <= max_sites else "INVALID"
+
+    first_site = _site_tok(tokens[0])
+    last_site = _site_tok(tokens[-1])
+    if first_site == "INVALID" or last_site == "INVALID":
+        return default_site, [], "❓ Unknown site. Must be V1 through V10. See /sites."
+
+    if len(tokens) == 1 and first_site:
+        return first_site, [], None
+    if first_site and len(tokens) >= 2:
+        site = first_site
+        raw_keys = tokens[1:]
+    elif last_site and len(tokens) >= 2:
+        site = last_site
+        raw_keys = tokens[:-1]
+    else:
+        site = default_site
+        raw_keys = tokens
+
+    deduped = []
+    seen = set()
+    for k in raw_keys:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+    return site, deduped, None
+
+
 async def cmd_add(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _is_admin(update):
         return await _deny(update)
-    if not ctx.args:
-        return await update.message.reply_text("Usage: /add <full-api-key> [V1..V10] (site defaults to first)")
     import app as appmod
     default_site = appmod.sites.sites[0]["id"] if appmod.sites.sites else "V1"
-    site = appmod.SiteManager.norm(ctx.args[1]) if len(ctx.args) > 1 else default_site
-    digits = "".join(filter(str.isdigit, site))
-    if digits and 1 <= int(digits) <= appmod.SiteManager.MAX_SITES:
-        if site not in [s["id"] for s in appmod.sites.sites]:
-            await appmod.sites.add_site(appmod.UPSTREAM_BASE_URL, sid=site)
-    else:
-        return await update.message.reply_text("❓ Unknown site. Must be V1 through V10. See /sites.")
-    pool = ctx.bot_data["pool"]
-    ok = await pool.add_key(ctx.args[0], site)
-    if ok:
-        await _react(update, "👍")
-        await update.message.reply_text(
-            f"✅ Key added to <code>{_h(site)}</code> and saved. Please delete your /add message for safety.",
+    raw_text = (update.message.text if update.message and update.message.text else "")
+    if not raw_text and ctx.args:
+        raw_text = "/add " + " ".join(ctx.args)
+    site, keys, err = parse_add_args(raw_text, default_site=default_site, max_sites=appmod.SiteManager.MAX_SITES)
+    if err:
+        return await update.message.reply_text(err)
+    if not keys:
+        return await update.message.reply_text(
+            "Usage:\n"
+            "• <code>/add V1 key1, key2, key3</code>\n"
+            "• <code>/add key1, key2 V2</code>\n"
+            "• <code>/add key1</code> (defaults to first site)",
             parse_mode=ParseMode.HTML,
         )
+    if site not in [s["id"] for s in appmod.sites.sites]:
+        await appmod.sites.add_site(appmod.UPSTREAM_BASE_URL, sid=site)
+    pool = ctx.bot_data["pool"]
+    added, dups = await pool.add_keys(keys, site=site)
+    if added:
+        await _react(update, "👍")
+        lines = [f"✅ Added <b>{len(added)}</b> key(s) to <code>{_h(site)}</code> and saved:"]
+        preview = ", ".join(f"<code>{_h(m)}</code>" for m in added[:10])
+        if len(added) > 10:
+            preview += f" … (+{len(added) - 10} more)"
+        lines.append(preview)
+        if dups:
+            lines.append(f"ℹ️ Skipped {len(dups)} duplicate(s).")
+        lines.append("Please delete your /add message for safety.")
+        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text("⚠️ That key is already in the pool.")
+        await update.message.reply_text(
+            f"⚠️ All {len(dups)} key(s) are already in the pool.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def cmd_rm(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2057,24 +2114,30 @@ async def cmd_port(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await _deny(update)
     import app as appmod
     if not ctx.args:
-        active = appmod.get_active_port()
-        free_list = appmod.scan_free_ports(8000, 6)
+        api_p = appmod.get_active_port()
+        wa_p = appmod.get_active_webapp_port()
+        wa_mode = "dedicated" if os.getenv("WEBAPP_ACTIVE_PORT") else "shared with API"
+        free_list = [p for p in appmod.scan_free_ports(8080, 6) if p != api_p]
         free_str = ", ".join(f"<code>{p}</code>" for p in free_list) or "none"
         await update.message.reply_text(
-            f"🔌 <b>Active Port:</b> <code>{active}</code>\n"
+            f"🔌 <b>API Proxy Port:</b> <code>{api_p}</code>\n"
+            f"📱 <b>WebApp Port:</b> <code>{wa_p}</code> ({wa_mode})\n"
             f"🟢 <b>Free Ports:</b> {free_str}\n\n"
-            "Set a port for next restart: <code>/port 8080</code> or <code>/port auto</code>",
+            "Set dedicated WebApp port for next restart:\n"
+            "• <code>/port 8080</code> (dedicated port)\n"
+            "• <code>/port auto</code> (auto-pick free port)\n"
+            "• <code>/port off</code> (share API port)",
             parse_mode=ParseMode.HTML,
         )
         return
     try:
-        port = appmod.set_env_port(ctx.args[0])
+        res = appmod.set_env_webapp_port(ctx.args[0])
     except ValueError as e:
         return await update.message.reply_text(f"❓ {_h(e)}")
     await _react(update, "👍")
     await update.message.reply_text(
-        f"✅ Saved <code>PORT={port}</code> to <code>.env</code>.\n"
-        "Restart the proxy (e.g. <code>./start.sh restart</code>) to listen on the new port.",
+        f"✅ Saved <code>WEBAPP_PORT</code> → <code>{_h(res)}</code> in <code>.env</code>.\n"
+        "Restart the proxy (e.g. <code>./start.sh restart</code>) to apply.",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2140,7 +2203,7 @@ def build_bot_app(pool) -> Application:
     app.add_handler(CommandHandler("sitereqlimit", cmd_sitereqlimit))
     app.add_handler(CommandHandler(["sitereqmin", "siterpmlimit"], cmd_sitereqmin))
     app.add_handler(CommandHandler("syncendpoints", cmd_syncendpoints))
-    app.add_handler(CommandHandler("port", cmd_port))
+    app.add_handler(CommandHandler(["port", "webappport"], cmd_port))
     app.add_handler(CommandHandler("sitetimeout", cmd_sitetimeout))
     app.add_handler(CommandHandler("siteheaders", cmd_siteheaders))
     app.add_handler(CommandHandler("siterm", cmd_siterm))

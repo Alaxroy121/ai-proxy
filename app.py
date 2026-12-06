@@ -61,6 +61,18 @@ def get_domain_url() -> str:
     return raw
 
 
+def get_webapp_url() -> str:
+    raw = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
+    if raw:
+        if not raw.startswith(("http://", "https://")):
+            raw = f"https://{raw}"
+        if not raw.endswith(("/webapp", "/dashboard")):
+            raw = f"{raw}/webapp"
+        return raw if raw.startswith("https://") else ""
+    domain = get_domain_url()
+    return f"{domain}/webapp" if domain.startswith("https://") else ""
+
+
 DOMAIN_URL = get_domain_url()
 
 
@@ -152,6 +164,75 @@ def set_env_port(port_spec: str) -> int:
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.environ["PORT"] = str(port)
     return port
+
+
+def resolve_webapp_port(raw_port: Optional[str] = None, host: str = "0.0.0.0") -> Optional[int]:
+    val = (raw_port if raw_port is not None else os.getenv("WEBAPP_PORT", "")).strip().lower()
+    if not val or val in ("off", "none", "same"):
+        return None
+    api_port = get_active_port()
+    if val in ("0", "auto", "free"):
+        cand = find_free_port(8080 if api_port != 8080 else 8081, host)
+        if cand == api_port:
+            cand = find_free_port(api_port + 1, host)
+        return cand
+    try:
+        port = int(val)
+    except ValueError:
+        return None
+    if port <= 0 or port > 65535 or port == api_port:
+        return None
+    auto_free = os.getenv("AUTO_FREE_PORT", "0").strip().lower() in ("1", "true", "yes")
+    if auto_free and not is_port_free(port, host):
+        return find_free_port(port + 1, host)
+    return port
+
+
+def get_active_webapp_port() -> int:
+    for var in ("WEBAPP_ACTIVE_PORT", "WEBAPP_PORT"):
+        raw = os.getenv(var, "").strip()
+        if raw.isdigit() and 1 <= int(raw) <= 65535:
+            return int(raw)
+    return get_active_port()
+
+
+def set_env_webapp_port(port_spec: str) -> str:
+    s = (port_spec or "").strip().lower()
+    api_port = get_active_port()
+    if s in ("off", "none", "same"):
+        new_val = ""
+        res_label = f"same as API ({api_port})"
+    elif s in ("auto", "free", "0"):
+        p = find_free_port(8080 if api_port != 8080 else 8081)
+        if p == api_port:
+            p = find_free_port(api_port + 1)
+        new_val = str(p)
+        res_label = new_val
+    else:
+        if not s.isdigit():
+            raise ValueError("WebApp port must be 1-65535, 'auto', or 'off'")
+        p = int(s)
+        if not (1 <= p <= 65535):
+            raise ValueError("WebApp port must be between 1 and 65535")
+        new_val = str(p)
+        res_label = new_val
+    env_path = Path(__file__).resolve().parent / ".env"
+    lines: List[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    found = False
+    new_lines: List[str] = []
+    for line in lines:
+        if re.match(r"^\s*WEBAPP_PORT\s*=", line):
+            new_lines.append(f"WEBAPP_PORT={new_val}")
+            found = True
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append(f"WEBAPP_PORT={new_val}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.environ["WEBAPP_PORT"] = new_val
+    return res_label
 KEYS_FILE = os.getenv("KEYS_FILE", "keys.txt")
 USAGE_WAL = os.getenv("USAGE_WAL", "usage.wal")
 FLUSH_SEC = int(os.getenv("FLUSH_SEC", "5"))
@@ -583,13 +664,29 @@ class KeyPool:
         return self.outbox.depth()
 
     async def add_key(self, key: str, site: str = "V1") -> bool:
-        key = key.strip()
+        added, _ = await self.add_keys([key], site=site)
+        return len(added) > 0
+
+    async def add_keys(self, keys: List[str], site: str = "V1") -> tuple:
+        """Bulk-add keys for a site. Returns (added_masked, duplicate_masked)."""
+        added: List[str] = []
+        dups: List[str] = []
         async with self._lock:
-            if any(k.key == key for k in self.keys):
-                return False
-            self.keys.append(KeyState(key, site=site))
-        await self._persist_keys()
-        return True
+            existing = {k.key for k in self.keys}
+            for raw in keys:
+                k = (raw or "").strip()
+                if not k:
+                    continue
+                ks = KeyState(k, site=site)
+                if k in existing:
+                    dups.append(ks.masked)
+                else:
+                    self.keys.append(ks)
+                    existing.add(k)
+                    added.append(ks.masked)
+        if added:
+            await self._persist_keys()
+        return added, dups
 
     def _find_index(self, ident: str) -> Optional[int]:
         ident = ident.strip()
@@ -1667,6 +1764,42 @@ async def lifespan(app: FastAPI):
     flush_task = asyncio.create_task(_flusher())
     reset_task = asyncio.create_task(_auto_resetter())
     endpoint_task = asyncio.create_task(_endpoint_syncer())
+
+    webapp_server = None
+    webapp_task = None
+    wport = resolve_webapp_port()
+    if wport is not None:
+        try:
+            import uvicorn as _uv
+            from webapp import register_webapp_routes as _reg_wa
+            whost = os.getenv("WEBAPP_HOST", "0.0.0.0")
+            wa_app = FastAPI(title="AI Proxy WebApp Dashboard")
+            _reg_wa(
+                wa_app,
+                pool=pool,
+                sites=sites,
+                get_domain_url=get_domain_url,
+                sync_openai_endpoints=sync_openai_endpoints,
+                health_fn=health,
+                check_proxy_auth=check_proxy_auth,
+                scan_free_ports_fn=scan_free_ports,
+                set_env_port_fn=set_env_webapp_port,
+                build_upstream_candidates_fn=build_upstream_candidates,
+            )
+            wa_cfg = _uv.Config(wa_app, host=whost, port=wport, log_level="warning")
+            webapp_server = _uv.Server(wa_cfg)
+            webapp_server.install_signal_handlers = lambda: None
+            webapp_task = asyncio.create_task(webapp_server.serve())
+            os.environ["WEBAPP_ACTIVE_PORT"] = str(wport)
+            print(f"[webapp] Dedicated dashboard server listening on http://{whost}:{wport}/webapp")
+        except Exception as e:
+            print(f"[webapp] failed to start dedicated WebApp port {wport}: {e}")
+            webapp_server = None
+            webapp_task = None
+            os.environ.pop("WEBAPP_ACTIVE_PORT", None)
+    else:
+        os.environ.pop("WEBAPP_ACTIVE_PORT", None)
+
     if TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_IDS:
         try:
             from bot import build_bot_app
@@ -1688,6 +1821,14 @@ async def lifespan(app: FastAPI):
     flush_task.cancel()
     reset_task.cancel()
     endpoint_task.cancel()
+    if webapp_server is not None:
+        webapp_server.should_exit = True
+    if webapp_task is not None:
+        try:
+            await asyncio.wait_for(webapp_task, timeout=5.0)
+        except Exception:
+            webapp_task.cancel()
+    os.environ.pop("WEBAPP_ACTIVE_PORT", None)
     try:
         await pool.outbox.flush(store)
         pool.store_ok = True
@@ -2066,6 +2207,8 @@ async def health():
         "ok": True,
         "mode": "path-pinned",
         "port": get_active_port(),
+        "webapp_port": get_active_webapp_port(),
+        "webapp_dedicated": bool(os.getenv("WEBAPP_ACTIVE_PORT")),
         "sites": [s["id"] for s in sites.sites],
         "keys_total": len(st),
         "keys_available": avail,
@@ -2119,7 +2262,7 @@ register_webapp_routes(
     health_fn=health,
     check_proxy_auth=check_proxy_auth,
     scan_free_ports_fn=scan_free_ports,
-    set_env_port_fn=set_env_port,
+    set_env_port_fn=set_env_webapp_port,
     build_upstream_candidates_fn=build_upstream_candidates,
 )
 

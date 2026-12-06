@@ -149,7 +149,7 @@ function renderAll() {
   document.getElementById('ovTokensSub').textContent = h.tokens_capacity_total ? `of ${fmt(h.tokens_capacity_total)} cap` : 'unlimited cap';
   const totalReqs = STATE.keys.reduce((a, k) => a + (k.req_used || 0), 0);
   document.getElementById('ovReqs').textContent = fmt(totalReqs);
-  document.getElementById('ovReqsSub').textContent = `port ${h.port || '-'}`;
+  document.getElementById('ovReqsSub').textContent = `api :${h.port || '-'} · app :${h.webapp_port || h.port || '-'}`;
   document.getElementById('ovEps').textContent = h.openai_endpoints_count;
   document.getElementById('ovEpsSub').textContent = h.openai_endpoints_synced_at ? 'auto-synced' : 'built-in catalog';
 
@@ -307,6 +307,7 @@ function renderSettings() {
   const h = STATE.health;
   document.getElementById('setDomain').textContent = STATE.domain_url || '(not set in .env)';
   document.getElementById('setPort').textContent = h.port || 8000;
+  document.getElementById('setWebappPort').textContent = h.webapp_dedicated ? `${h.webapp_port} (dedicated)` : `${h.webapp_port || h.port || 8000} (shared with API)`;
   document.getElementById('setStore').textContent = h.store || 'file';
   document.getElementById('setEndpoints').textContent = `${h.openai_endpoints_count} endpoints`;
 }
@@ -315,7 +316,7 @@ async function scanFreePorts() {
   const box = document.getElementById('freePortsBox');
   box.innerHTML = '<span class="muted">Scanning free ports…</span>';
   try {
-    const start = parseInt(document.getElementById('portInput').value || '8000', 10) || 8000;
+    const start = parseInt(document.getElementById('portInput').value || '8080', 10) || 8080;
     const res = await api(`/webapp/api/port/check?start=${start}`);
     box.innerHTML = res.free_ports.map(p =>
       `<button class="chip" onclick="document.getElementById('portInput').value=${p}">${p} (free)</button>`
@@ -327,11 +328,11 @@ async function scanFreePorts() {
 
 async function savePort() {
   const raw = document.getElementById('portInput').value.trim();
-  if (!raw) return toast('Enter a port number or "auto"', 'error');
+  if (!raw) return toast('Enter a port, "auto", or "off"', 'error');
   try {
     const r = await api('/webapp/api/port/set', { port: raw });
     haptic('success');
-    toast(`Saved PORT=${r.port} to .env (${r.note})`);
+    toast(`Saved WEBAPP_PORT=${r.port} (${r.note})`);
     await loadState();
   } catch (e) {
     toast(e.message, 'error');
@@ -368,17 +369,21 @@ function closeModal() {
 function openAddKey() {
   const opts = STATE.sites.map(s => `<option value="${esc(s.id)}">${esc(s.id)}${s.title ? ' - ' + esc(s.title) : ''}</option>`).join('');
   openModal(`
-    <h3>Add API Key</h3>
+    <h3>Add API Keys</h3>
     <div class="form-row"><label>Website Slot</label><select id="akSite">${opts}</select></div>
-    <div class="form-row"><label>API Key</label><input id="akVal" placeholder="sk-..." /></div>
-    <div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="submitAddKey()">Save Key</button></div>
+    <div class="form-row"><label>API Key(s) — comma, space, or newline separated</label>
+      <textarea id="akVal" rows="3" placeholder="sk-key1, sk-key2, ..." style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;"></textarea>
+    </div>
+    <div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="submitAddKey()">Save Key(s)</button></div>
   `);
 }
 
 async function submitAddKey() {
   try {
-    await api('/webapp/api/keys/add', { site: document.getElementById('akSite').value, key: document.getElementById('akVal').value.trim() });
-    haptic('success'); closeModal(); toast('Key added'); await loadState();
+    const r = await api('/webapp/api/keys/add', { site: document.getElementById('akSite').value, key: document.getElementById('akVal').value.trim() });
+    haptic('success'); closeModal();
+    toast(`Added ${r.added || 1} key(s)` + (r.duplicates ? ` (${r.duplicates} skipped)` : ''));
+    await loadState();
   } catch (e) { toast(e.message, 'error'); }
 }
 
