@@ -68,7 +68,9 @@ def verify_telegram_init_data(
 
     uid = str(user_obj.get("id", ""))
     allowed = admin_ids if admin_ids is not None else _admin_ids()
-    if allowed and uid not in allowed:
+    if not allowed:
+        raise HTTPException(status_code=403, detail="TELEGRAM_ADMIN_IDS is not configured")
+    if uid not in allowed:
         raise HTTPException(status_code=403, detail="Not authorized (not in TELEGRAM_ADMIN_IDS)")
 
     return user_obj
@@ -169,23 +171,22 @@ DASHBOARD_HTML = """<!doctype html>
 
     <section id="tab-settings" class="tab-panel hidden">
       <div class="card">
-        <strong>Runtime &amp; Ports</strong>
+        <strong>Runtime &amp; Port</strong>
         <div class="muted" style="margin-top:8px;">Domain URL: <span id="setDomain" class="mono">-</span></div>
-        <div class="muted" style="margin-top:6px;">API Proxy Port: <span id="setPort" class="mono">-</span></div>
-        <div class="muted" style="margin-top:6px;">WebApp Dashboard Port: <span id="setWebappPort" class="mono">-</span></div>
+        <div class="muted" style="margin-top:6px;">Active Port (API + WebApp): <span id="setPort" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">Storage: <span id="setStore" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">OpenAI Endpoints: <span id="setEndpoints" class="mono">-</span></div>
       </div>
 
       <div class="card">
         <div class="row" style="margin-bottom:8px;">
-          <strong>WebApp Port (WEBAPP_PORT in .env)</strong>
+          <strong>Server Port (PORT in .env)</strong>
           <button class="btn sm" onclick="scanFreePorts()">🔍 Find Free Ports</button>
         </div>
         <div class="form-row">
-          <label>Set dedicated WebApp port (1–65535, <code>auto</code>, or <code>off</code> to share API port)</label>
+          <label>Set single server port (1–65535 or <code>auto</code>)</label>
           <div class="row-nowrap">
-            <input id="portInput" placeholder="8080, auto, or off" />
+            <input id="portInput" placeholder="8000 or auto" />
             <button class="btn primary" onclick="savePort()">Save</button>
           </div>
         </div>
@@ -247,17 +248,10 @@ def register_webapp_routes(
 
     async def check_webapp_auth(request: Request):
         init_data = request.headers.get("x-telegram-init-data", "").strip()
+        if not init_data:
+            raise HTTPException(status_code=401, detail="Locked: open inside Telegram Mini App only")
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        if init_data:
-            verify_telegram_init_data(init_data, bot_token)
-            return
-        proxy_key = os.getenv("PROXY_API_KEY", "").strip()
-        if not proxy_key:
-            return
-        auth = request.headers.get("authorization", "")
-        if auth == f"Bearer {proxy_key}" or request.headers.get("x-api-key") == proxy_key:
-            return
-        raise HTTPException(status_code=401, detail="Open inside Telegram or provide PROXY_API_KEY")
+        verify_telegram_init_data(init_data, bot_token)
 
     @app.get("/webapp", response_class=HTMLResponse)
     @app.get("/dashboard", response_class=HTMLResponse)

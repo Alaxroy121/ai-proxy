@@ -111,23 +111,44 @@ function resetBadgeText(s) {
   return `${map[s.reset_mode] || s.reset_mode}${cd ? ' · ' + cd : ''}`;
 }
 
+function showLockedState(reason) {
+  document.getElementById('skelWrap').classList.add('hidden');
+  document.querySelectorAll('.tab-panel').forEach(el => el.classList.add('hidden'));
+  const nav = document.querySelector('.bottom-nav');
+  if (nav) nav.classList.add('hidden');
+  const pill = document.getElementById('storePill');
+  if (pill) {
+    pill.innerHTML = '<span class="dot bad"></span> locked';
+    pill.className = 'pill bad';
+  }
+  const errEl = document.getElementById('authErr');
+  errEl.classList.remove('hidden');
+  errEl.innerHTML = `<strong>🔒 Locked — Open inside Telegram Mini App only</strong><div class="muted" style="margin-top:6px;">${esc(reason)}</div>`;
+}
+
 async function loadState(manual = false) {
+  if (!tg || !tg.initData) {
+    showLockedState('Open this dashboard from your Telegram bot (only authorized TELEGRAM_ADMIN_IDS accounts can access it).');
+    return;
+  }
   const ico = document.getElementById('refreshIco');
   if (ico && manual) ico.classList.add('spin');
   try {
     STATE = await api('/webapp/api/state');
     document.getElementById('authErr').classList.add('hidden');
     document.getElementById('skelWrap').classList.add('hidden');
+    const nav = document.querySelector('.bottom-nav');
+    if (nav) nav.classList.remove('hidden');
+    ['overview', 'sites', 'keys', 'settings'].forEach(t => {
+      document.getElementById('tab-' + t).classList.toggle('hidden', t !== CURRENT_TAB);
+    });
     renderAll();
     if (manual) {
       haptic('success');
       toast('Synced');
     }
   } catch (e) {
-    document.getElementById('skelWrap').classList.add('hidden');
-    const errEl = document.getElementById('authErr');
-    errEl.classList.remove('hidden');
-    errEl.innerHTML = `<strong>Connection / Auth Error</strong><div class="muted" style="margin-top:4px;">${esc(e.message)}</div>`;
+    showLockedState(e.message);
     if (manual) toast(e.message, 'error');
   } finally {
     if (ico) ico.classList.remove('spin');
@@ -149,7 +170,7 @@ function renderAll() {
   document.getElementById('ovTokensSub').textContent = h.tokens_capacity_total ? `of ${fmt(h.tokens_capacity_total)} cap` : 'unlimited cap';
   const totalReqs = STATE.keys.reduce((a, k) => a + (k.req_used || 0), 0);
   document.getElementById('ovReqs').textContent = fmt(totalReqs);
-  document.getElementById('ovReqsSub').textContent = `api :${h.port || '-'} · app :${h.webapp_port || h.port || '-'}`;
+  document.getElementById('ovReqsSub').textContent = `port :${h.port || '-'}`;
   document.getElementById('ovEps').textContent = h.openai_endpoints_count;
   document.getElementById('ovEpsSub').textContent = h.openai_endpoints_synced_at ? 'auto-synced' : 'built-in catalog';
 
@@ -307,7 +328,6 @@ function renderSettings() {
   const h = STATE.health;
   document.getElementById('setDomain').textContent = STATE.domain_url || '(not set in .env)';
   document.getElementById('setPort').textContent = h.port || 8000;
-  document.getElementById('setWebappPort').textContent = h.webapp_dedicated ? `${h.webapp_port} (dedicated)` : `${h.webapp_port || h.port || 8000} (shared with API)`;
   document.getElementById('setStore').textContent = h.store || 'file';
   document.getElementById('setEndpoints').textContent = `${h.openai_endpoints_count} endpoints`;
 }
@@ -316,7 +336,7 @@ async function scanFreePorts() {
   const box = document.getElementById('freePortsBox');
   box.innerHTML = '<span class="muted">Scanning free ports…</span>';
   try {
-    const start = parseInt(document.getElementById('portInput').value || '8080', 10) || 8080;
+    const start = parseInt(document.getElementById('portInput').value || '8000', 10) || 8000;
     const res = await api(`/webapp/api/port/check?start=${start}`);
     box.innerHTML = res.free_ports.map(p =>
       `<button class="chip" onclick="document.getElementById('portInput').value=${p}">${p} (free)</button>`
@@ -328,11 +348,11 @@ async function scanFreePorts() {
 
 async function savePort() {
   const raw = document.getElementById('portInput').value.trim();
-  if (!raw) return toast('Enter a port, "auto", or "off"', 'error');
+  if (!raw) return toast('Enter a port or "auto"', 'error');
   try {
     const r = await api('/webapp/api/port/set', { port: raw });
     haptic('success');
-    toast(`Saved WEBAPP_PORT=${r.port} (${r.note})`);
+    toast(`Saved PORT=${r.port} (${r.note})`);
     await loadState();
   } catch (e) {
     toast(e.message, 'error');
@@ -523,5 +543,5 @@ async function syncEndpoints() {
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
 loadState();
-setInterval(() => { if (AUTO_REFRESH && !document.hidden) loadState(false); }, 15000);
+setInterval(() => { if (AUTO_REFRESH && !document.hidden && tg && tg.initData) loadState(false); }, 15000);
 setInterval(() => { if (STATE) { renderOverviewSites(); renderSites(); } }, 30000);

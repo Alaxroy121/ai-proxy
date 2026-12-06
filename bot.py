@@ -129,7 +129,7 @@ COMMAND_MENU = [
     ("reqlimit", "Request budget per key: /reqlimit <num> <n>"),
     ("reqmin", "Req/min limit per key: /reqmin <num> <rpm>"),
     ("syncendpoints", "Sync OpenAI endpoints now"),
-    ("port", "Check free ports or set WebApp port"),
+    ("port", "Check free ports or set PORT"),
     ("rm", "Remove a key: /rm <num>"),
     ("enable", "Re-enable a key: /enable <num>"),
     ("disable", "Take a key offline: /disable <num>"),
@@ -161,7 +161,7 @@ HELP_TEXT = (
     "/siteheaders &lt;V1..V10&gt; &lt;ref&gt; &lt;title&gt; – custom headers\n"
     "/siterm &lt;V1..V10&gt; – remove website slot\n"
     "/syncendpoints – update OpenAI endpoint list from OpenAPI spec\n"
-    "/port <code>[port|auto|off]</code> – check free ports or set WEBAPP_PORT in .env</blockquote>\n\n"
+    "/port <code>[port|auto]</code> – check free ports or set PORT in .env</blockquote>\n\n"
     "<blockquote expandable>🔑 <b>Keys Management:</b>\n"
     "/add <code>[V1..V10]</code> &lt;key1, key2, …&gt; – add one or many keys\n"
     "/limit &lt;num&gt; &lt;tokens&gt; – token budget (<code>0</code>/<code>off</code> = unlimited)\n"
@@ -180,8 +180,6 @@ HELP_TEXT = (
 def webapp_url() -> str:
     try:
         import app as appmod
-        if hasattr(appmod, "get_webapp_url"):
-            return appmod.get_webapp_url()
         domain = appmod.get_domain_url()
         return f"{domain}/webapp" if domain.startswith("https://") else ""
     except Exception:
@@ -836,12 +834,10 @@ def render_config(pool=None) -> str:
     domain = appmod.get_domain_url()
     domain_line = f"domain url: <code>{_h(domain)}</code>\n" if domain else "domain url: <code>unset</code> (set <code>DOMAIN_URL</code> in .env)\n"
     port_num = appmod.get_active_port() if hasattr(appmod, "get_active_port") else os.getenv("PORT", "8000")
-    wa_port = appmod.get_active_webapp_port() if hasattr(appmod, "get_active_webapp_port") else port_num
-    wa_mode = "dedicated" if os.getenv("WEBAPP_ACTIVE_PORT") else "shared with API"
     return (
         "⚙️ <b>Configuration (V1–V10)</b>\n"
         f"{domain_line}"
-        f"api port: <code>{_h(port_num)}</code> · webapp port: <code>{_h(wa_port)}</code> ({wa_mode})\n"
+        f"port: <code>{_h(port_num)}</code> (single port for API + WebApp)\n"
         "mode: isolated paths per site — /v1→V1 … /v10→V10 (X-Site overrides)\n"
         f"<blockquote expandable><b>websites:</b>\n{sites_txt}</blockquote>\n"
         f"<blockquote>token budget/key: <code>{appmod.MAX_TOKENS_PER_KEY}</code> (0 = unlimited)\n"
@@ -2115,28 +2111,24 @@ async def cmd_port(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     import app as appmod
     if not ctx.args:
         api_p = appmod.get_active_port()
-        wa_p = appmod.get_active_webapp_port()
-        wa_mode = "dedicated" if os.getenv("WEBAPP_ACTIVE_PORT") else "shared with API"
-        free_list = [p for p in appmod.scan_free_ports(8080, 6) if p != api_p]
+        free_list = [p for p in appmod.scan_free_ports(8000, 6) if p != api_p]
         free_str = ", ".join(f"<code>{p}</code>" for p in free_list) or "none"
         await update.message.reply_text(
-            f"🔌 <b>API Proxy Port:</b> <code>{api_p}</code>\n"
-            f"📱 <b>WebApp Port:</b> <code>{wa_p}</code> ({wa_mode})\n"
+            f"🔌 <b>Active Port (API + WebApp):</b> <code>{api_p}</code>\n"
             f"🟢 <b>Free Ports:</b> {free_str}\n\n"
-            "Set dedicated WebApp port for next restart:\n"
-            "• <code>/port 8080</code> (dedicated port)\n"
-            "• <code>/port auto</code> (auto-pick free port)\n"
-            "• <code>/port off</code> (share API port)",
+            "Set port for next restart:\n"
+            "• <code>/port 8000</code> (set specific port)\n"
+            "• <code>/port auto</code> (auto-pick a free port)",
             parse_mode=ParseMode.HTML,
         )
         return
     try:
-        res = appmod.set_env_webapp_port(ctx.args[0])
+        res = appmod.set_env_port(ctx.args[0])
     except ValueError as e:
         return await update.message.reply_text(f"❓ {_h(e)}")
     await _react(update, "👍")
     await update.message.reply_text(
-        f"✅ Saved <code>WEBAPP_PORT</code> → <code>{_h(res)}</code> in <code>.env</code>.\n"
+        f"✅ Saved <code>PORT</code> → <code>{_h(res)}</code> in <code>.env</code>.\n"
         "Restart the proxy (e.g. <code>./start.sh restart</code>) to apply.",
         parse_mode=ParseMode.HTML,
     )
@@ -2203,7 +2195,7 @@ def build_bot_app(pool) -> Application:
     app.add_handler(CommandHandler("sitereqlimit", cmd_sitereqlimit))
     app.add_handler(CommandHandler(["sitereqmin", "siterpmlimit"], cmd_sitereqmin))
     app.add_handler(CommandHandler("syncendpoints", cmd_syncendpoints))
-    app.add_handler(CommandHandler(["port", "webappport"], cmd_port))
+    app.add_handler(CommandHandler("port", cmd_port))
     app.add_handler(CommandHandler("sitetimeout", cmd_sitetimeout))
     app.add_handler(CommandHandler("siteheaders", cmd_siteheaders))
     app.add_handler(CommandHandler("siterm", cmd_siterm))
