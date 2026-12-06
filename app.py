@@ -10,11 +10,13 @@ import json
 import math
 import os
 import re
+import socket
 import time
 import zlib
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse
@@ -45,6 +47,111 @@ OPENAI_OPENAPI_SPEC_URL = os.getenv(
     "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.yaml",
 ).strip()
 OPENAI_ENDPOINTS_SYNC_HOURS = float(os.getenv("OPENAI_ENDPOINTS_SYNC_HOURS", "24"))
+
+
+def get_domain_url() -> str:
+    raw = (
+        os.getenv("DOMAIN_URL", "")
+        or os.getenv("PROXY_DOMAIN", "")
+        or os.getenv("PUBLIC_URL", "")
+        or os.getenv("PROXY_URL", "")
+    ).strip().rstrip("/")
+    if raw and not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    return raw
+
+
+DOMAIN_URL = get_domain_url()
+
+
+def is_port_free(port: int, host: str = "0.0.0.0") -> bool:
+    if not (1 <= port <= 65535):
+        return False
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def find_free_port(preferred: int = 8000, host: str = "0.0.0.0") -> int:
+    start = preferred if 1 <= preferred <= 65535 else 8000
+    for p in range(start, min(65536, start + 100)):
+        if is_port_free(p, host):
+            return p
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def scan_free_ports(start: int = 8000, count: int = 8, host: str = "0.0.0.0") -> List[int]:
+    out: List[int] = []
+    p = max(1024, min(65000, int(start)))
+    while len(out) < count and p <= 65535:
+        if is_port_free(p, host):
+            out.append(p)
+        p += 1
+    return out
+
+
+def resolve_listen_port(raw_port: Optional[str] = None, host: str = "0.0.0.0") -> int:
+    val = (raw_port if raw_port is not None else os.getenv("PORT", "8000")).strip().lower()
+    auto_free = os.getenv("AUTO_FREE_PORT", "0").strip().lower() in ("1", "true", "yes")
+    if not val or val in ("0", "auto", "free"):
+        return find_free_port(8000, host)
+    try:
+        port = int(val)
+    except ValueError:
+        return find_free_port(8000, host)
+    if port <= 0 or port > 65535:
+        return find_free_port(8000, host)
+    if auto_free and not is_port_free(port, host):
+        return find_free_port(port + 1, host)
+    return port
+
+
+def get_active_port() -> int:
+    for var in ("PROXY_ACTIVE_PORT", "PORT"):
+        raw = os.getenv(var, "").strip()
+        if raw.isdigit() and 1 <= int(raw) <= 65535:
+            return int(raw)
+    return 8000
+
+
+def set_env_port(port_spec: str) -> int:
+    s = (port_spec or "").strip().lower()
+    if s in ("auto", "free", "0"):
+        port = find_free_port(8000)
+    else:
+        if not s.isdigit():
+            raise ValueError("Port must be a number (1-65535) or 'auto'")
+        port = int(s)
+        if not (1 <= port <= 65535):
+            raise ValueError("Port must be between 1 and 65535")
+    env_path = Path(__file__).resolve().parent / ".env"
+    lines: List[str] = []
+    if env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    found = False
+    new_lines: List[str] = []
+    for line in lines:
+        if re.match(r"^\s*PORT\s*=", line):
+            new_lines.append(f"PORT={port}")
+            found = True
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append(f"PORT={port}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.environ["PORT"] = str(port)
+    return port
 KEYS_FILE = os.getenv("KEYS_FILE", "keys.txt")
 USAGE_WAL = os.getenv("USAGE_WAL", "usage.wal")
 FLUSH_SEC = int(os.getenv("FLUSH_SEC", "5"))
@@ -408,11 +515,11 @@ class KeyPool:
             i = self._find_index(ident)
             if i is None:
                 return None
-            self.keys[i].token_limit = max(0, limit)
+            self.keys[i].token_limit = limit
             full, masked = self.keys[i].key, self.keys[i].masked
         if self.store is not None:
             try:
-                await self.store.update_key(full, token_limit=max(0, limit))
+                await self.store.update_key(full, token_limit=limit)
             except Exception as e:
                 print(f"[store] limit save failed: {e}")
         return masked
@@ -678,9 +785,93 @@ class SiteManager:
 
     @staticmethod
     def _blank(sid: str, url: str) -> dict:
-        return {"id": sid, "url": url, "reset_hours": 0, "last_reset": 0.0,
+        return {"id": sid, "url": url, "reset_mode": "", "reset_hours": 0, "last_reset": 0.0,
                 "token_budget": 0, "req_budget": 0, "req_per_min": 0,
                 "timeout": 0, "referer": "", "title": ""}
+
+    @staticmethod
+    def _infer_reset_mode(reset_mode: str, reset_hours: float) -> str:
+        m = (reset_mode or "").strip().lower()
+        if m in ("day", "week", "month", "hours"):
+            return m
+        if reset_hours <= 0:
+            return ""
+        if abs(reset_hours - 24.0) < 1e-6:
+            return "day"
+        if abs(reset_hours - 168.0) < 1e-6:
+            return "week"
+        if abs(reset_hours - 720.0) < 1e-6 or abs(reset_hours - 744.0) < 1e-6:
+            return "month"
+        return "hours"
+
+    @staticmethod
+    def parse_reset_spec(spec: str) -> Optional[tuple]:
+        s = (spec or "").strip().lower()
+        if s in ("0", "0h", "off", "none", "disable", "disabled"):
+            return "", 0.0
+        if s in ("day", "daily", "d", "1d", "24", "24h"):
+            return "day", 24.0
+        if s in ("week", "weekly", "w", "1w", "7d", "168", "168h"):
+            return "week", 168.0
+        if s in ("month", "monthly", "m", "mo", "1m", "1mo", "30d", "31d", "720", "720h"):
+            return "month", 720.0
+        if s.endswith("d") and s[:-1].isdigit():
+            days = int(s[:-1])
+            if days > 0:
+                return "hours", float(days * 24)
+        num_str = s[:-1] if s.endswith("h") else s
+        try:
+            hours = float(num_str)
+        except ValueError:
+            return None
+        if hours <= 0:
+            return "", 0.0
+        return SiteManager._infer_reset_mode("", hours), hours
+
+    @classmethod
+    def is_site_due(cls, s: dict, now: Optional[float] = None) -> bool:
+        now = time.time() if now is None else now
+        rh = float(s.get("reset_hours") or 0)
+        mode = cls._infer_reset_mode(s.get("reset_mode", ""), rh)
+        if not mode:
+            return False
+        last = float(s.get("last_reset") or 0)
+        if last <= 0:
+            return False
+        now_dt = datetime.fromtimestamp(now, timezone.utc)
+        last_dt = datetime.fromtimestamp(last, timezone.utc)
+        if mode == "day":
+            return now_dt.date() > last_dt.date()
+        if mode == "week":
+            return now_dt.isocalendar()[:2] > last_dt.isocalendar()[:2]
+        if mode == "month":
+            return (now_dt.year, now_dt.month) > (last_dt.year, last_dt.month)
+        return rh > 0 and (now - last) >= rh * 3600.0
+
+    @classmethod
+    def next_reset_info(cls, s: dict, now: Optional[float] = None) -> Optional[tuple]:
+        """Return (mode, next_reset_ts, seconds_left) or None when auto-reset is off."""
+        now = time.time() if now is None else now
+        rh = float(s.get("reset_hours") or 0)
+        mode = cls._infer_reset_mode(s.get("reset_mode", ""), rh)
+        if not mode:
+            return None
+        now_dt = datetime.fromtimestamp(now, timezone.utc)
+        if mode == "day":
+            next_dt = (now_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            next_ts = next_dt.timestamp()
+        elif mode == "week":
+            days_ahead = 7 - now_dt.weekday()
+            next_dt = (now_dt + timedelta(days=days_ahead)).replace(hour=0, minute=0, second=0, microsecond=0)
+            next_ts = next_dt.timestamp()
+        elif mode == "month":
+            y, m = (now_dt.year + 1, 1) if now_dt.month == 12 else (now_dt.year, now_dt.month + 1)
+            next_dt = datetime(y, m, 1, 0, 0, 0, tzinfo=timezone.utc)
+            next_ts = next_dt.timestamp()
+        else:
+            last = float(s.get("last_reset") or now)
+            next_ts = last + rh * 3600.0
+        return mode, next_ts, max(0.0, next_ts - now)
 
     @classmethod
     def norm(cls, sid: str) -> str:
@@ -705,9 +896,15 @@ class SiteManager:
             url = s.get("url", "")
             if not url.startswith("http"):
                 continue
+            rh = float(s.get("reset_hours") or 0)
+            rmode = self._infer_reset_mode(s.get("reset_mode") or "", rh)
+            last_r = float(s.get("last_reset") or 0)
+            if rmode and last_r <= 0:
+                last_r = time.time()
             valid.append({"id": self.norm(s["id"]), "url": url.rstrip("/"),
-                          "reset_hours": float(s.get("reset_hours") or 0),
-                          "last_reset": float(s.get("last_reset") or 0),
+                          "reset_mode": rmode,
+                          "reset_hours": rh,
+                          "last_reset": last_r,
                           "token_budget": int(s.get("token_budget") or 0),
                           "req_budget": int(s.get("req_budget") or 0),
                           "req_per_min": int(s.get("req_per_min") or 0),
@@ -835,21 +1032,29 @@ class SiteManager:
             b = next((s for s in self.sites if s["id"] == sb), None)
             if a is None or b is None:
                 return False
-            for field in ("url", "reset_hours", "last_reset",
+            for field in ("url", "reset_mode", "reset_hours", "last_reset",
                           "token_budget", "req_budget", "req_per_min", "timeout", "referer", "title"):
                 a[field], b[field] = b[field], a[field]
         await self._save()
         return True
 
-    async def set_reset(self, sid: str, hours: float) -> bool:
+    async def set_reset(self, sid: str, hours_or_spec, mode: Optional[str] = None) -> bool:
         sid = self.norm(sid)
+        if isinstance(hours_or_spec, str):
+            parsed = self.parse_reset_spec(hours_or_spec)
+            if parsed is None:
+                return False
+            rmode, hours = parsed
+        else:
+            hours = max(0.0, float(hours_or_spec))
+            rmode = self._infer_reset_mode(mode or "", hours)
         async with self._lock:
             hit = next((s for s in self.sites if s["id"] == sid), None)
             if hit is None:
                 return False
-            hit["reset_hours"] = max(0.0, hours)
-            import time
-            hit["last_reset"] = time.time()
+            hit["reset_mode"] = rmode
+            hit["reset_hours"] = hours
+            hit["last_reset"] = time.time() if rmode else 0.0
         await self._save()
         return True
 
@@ -892,20 +1097,14 @@ class SiteManager:
         await self._save()
         return True
 
-    def due_sites(self):
-        import time
-        now = time.time()
-        return [s["id"] for s in self.sites
-                if (s.get("reset_hours") or 0) > 0
-                and now - (s.get("last_reset") or 0) >= s["reset_hours"] * 3600]
+    def due_sites(self, now: Optional[float] = None):
+        now = time.time() if now is None else now
+        return [s["id"] for s in self.sites if self.is_site_due(s, now)]
 
-    async def take_due(self):
-        import time
-        now = time.time()
+    async def take_due(self, now: Optional[float] = None):
+        now = time.time() if now is None else now
         async with self._lock:
-            due = [s for s in self.sites
-                   if (s.get("reset_hours") or 0) > 0
-                   and now - (s.get("last_reset") or 0) >= s["reset_hours"] * 3600]
+            due = [s for s in self.sites if self.is_site_due(s, now)]
             for s in due:
                 s["last_reset"] = now
         if due:
@@ -1448,8 +1647,8 @@ async def lifespan(app: FastAPI):
                         try:
                             await tg_app.bot.send_message(
                                 int(aid),
-                                f"🔁 `{sid}` usage auto-reset — sequence starts at key 1.",
-                                parse_mode="Markdown")
+                                f"🔁 <code>{sid}</code> usage auto-reset — sequence starts at key 1.",
+                                parse_mode="HTML")
                         except Exception:
                             pass
 
@@ -1866,6 +2065,7 @@ async def health():
     return {
         "ok": True,
         "mode": "path-pinned",
+        "port": get_active_port(),
         "sites": [s["id"] for s in sites.sites],
         "keys_total": len(st),
         "keys_available": avail,
@@ -1907,6 +2107,21 @@ async def keys_reload(_=Depends(check_proxy_auth)):
 @app.get("/", response_class=PlainTextResponse)
 async def root():
     return "AI rotating proxy running. Use /v1/chat/completions with your PROXY_API_KEY."
+
+
+from webapp import register_webapp_routes
+register_webapp_routes(
+    app,
+    pool=pool,
+    sites=sites,
+    get_domain_url=get_domain_url,
+    sync_openai_endpoints=sync_openai_endpoints,
+    health_fn=health,
+    check_proxy_auth=check_proxy_auth,
+    scan_free_ports_fn=scan_free_ports,
+    set_env_port_fn=set_env_port,
+    build_upstream_candidates_fn=build_upstream_candidates,
+)
 
 
 def _resolve_site_and_path(request: Request):
@@ -2486,3 +2701,16 @@ app.add_api_route("/V{site}", proxy_request, methods=["GET", "POST"],
                   dependencies=[Depends(check_proxy_auth)])
 app.add_api_route("/{full_path:path}", proxy_request, methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                   dependencies=[Depends(check_proxy_auth)])
+
+
+if __name__ == "__main__":
+    import argparse
+    import uvicorn
+    parser = argparse.ArgumentParser(description="AI Key Rotating Proxy")
+    parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"))
+    parser.add_argument("--port", default=None, help="Port number or 'auto' to pick a free port")
+    args = parser.parse_args()
+    listen_port = resolve_listen_port(args.port, args.host)
+    os.environ["PROXY_ACTIVE_PORT"] = str(listen_port)
+    print(f"[ai-proxy] Listening on http://{args.host}:{listen_port}")
+    uvicorn.run(app, host=args.host, port=listen_port)

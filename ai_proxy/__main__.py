@@ -51,7 +51,16 @@ except ImportError:
 
 
 def main():
-    uvicorn.run(fastapi_app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    import argparse
+    from app import resolve_listen_port
+    parser = argparse.ArgumentParser(description="AI Key Rotating Proxy")
+    parser.add_argument("--host", default=os.getenv("HOST", "0.0.0.0"))
+    parser.add_argument("--port", default=None, help="Port number or 'auto' for a free port")
+    args = parser.parse_args()
+    listen_port = resolve_listen_port(args.port, args.host)
+    os.environ["PROXY_ACTIVE_PORT"] = str(listen_port)
+    print(f"[ai-proxy] Listening on http://{args.host}:{listen_port}")
+    uvicorn.run(fastapi_app, host=args.host, port=listen_port)
 
 
 if __name__ == "__main__":
