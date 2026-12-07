@@ -3,6 +3,8 @@ if (tg) {
   try {
     tg.ready();
     tg.expand();
+    if (tg.setHeaderColor) tg.setHeaderColor('#f5efe2');
+    if (tg.setBackgroundColor) tg.setBackgroundColor('#f5efe2');
   } catch (_) {}
 }
 
@@ -56,7 +58,11 @@ async function api(path, body = null) {
     body: body ? JSON.stringify(body) : null,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const err = new Error(data.detail || data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -148,7 +154,16 @@ async function loadState(manual = false) {
       toast('Synced');
     }
   } catch (e) {
-    showLockedState(e.message);
+    document.getElementById('skelWrap').classList.add('hidden');
+    if (e && (e.status === 401 || e.status === 403)) {
+      showLockedState(e.message);
+    } else if (!STATE) {
+      const errEl = document.getElementById('authErr');
+      errEl.classList.remove('hidden');
+      errEl.innerHTML = `<strong>Connection Issue</strong><div class="muted" style="margin-top:6px;">${esc(e.message)}</div>`;
+    } else {
+      toast(e.message, 'error');
+    }
     if (manual) toast(e.message, 'error');
   } finally {
     if (ico) ico.classList.remove('spin');
@@ -158,11 +173,11 @@ async function loadState(manual = false) {
 function renderAll() {
   if (!STATE) return;
   const h = STATE.health;
-  const dot = document.getElementById('statusDot');
   const pill = document.getElementById('storePill');
-  dot.className = 'dot' + (h.store_ok ? '' : ' bad');
-  pill.innerHTML = `<span class="dot ${h.store_ok ? '' : 'bad'}"></span> ${esc(h.store_ok ? h.store.split(':')[0] : 'store err')}`;
-  pill.className = 'pill ' + (h.store_ok ? 'ok' : 'bad');
+  if (pill) {
+    pill.innerHTML = `<span id="statusDot" class="dot ${h.store_ok ? '' : 'bad'}"></span> ${esc(h.store_ok ? h.store.split(':')[0] : 'store err')}`;
+    pill.className = 'pill ' + (h.store_ok ? 'ok' : 'bad');
+  }
 
   document.getElementById('ovKeys').textContent = `${h.keys_available}/${h.keys_total}`;
   document.getElementById('ovKeysSub').textContent = `${STATE.sites.length} site${STATE.sites.length === 1 ? '' : 's'} active`;
@@ -392,7 +407,7 @@ function openAddKey() {
     <h3>Add API Keys</h3>
     <div class="form-row"><label>Website Slot</label><select id="akSite">${opts}</select></div>
     <div class="form-row"><label>API Key(s) — comma, space, or newline separated</label>
-      <textarea id="akVal" rows="3" placeholder="sk-key1, sk-key2, ..." style="width:100%;padding:10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;"></textarea>
+      <textarea id="akVal" rows="3" placeholder="sk-key1, sk-key2, ..."></textarea>
     </div>
     <div class="row"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" onclick="submitAddKey()">Save Key(s)</button></div>
   `);

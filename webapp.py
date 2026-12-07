@@ -82,6 +82,9 @@ DASHBOARD_HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>AI Proxy Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="/webapp/static/webapp.css" />
 </head>
@@ -90,7 +93,7 @@ DASHBOARD_HTML = """<!doctype html>
     <div class="topbar-inner">
       <div class="brand">
         <div class="brand-badge">⚡</div>
-        <span>AI Proxy</span>
+        <div class="brand-text">AI Proxy<span>.</span></div>
       </div>
       <div class="topbar-actions">
         <span id="storePill" class="pill"><span id="statusDot" class="dot"></span> loading</span>
@@ -112,22 +115,22 @@ DASHBOARD_HTML = """<!doctype html>
 
     <section id="tab-overview" class="tab-panel">
       <div class="grid2">
-        <div class="card kpi-card">
+        <div class="card kpi-card kpi-mint">
           <div class="stat-label">Keys Ready</div>
           <div id="ovKeys" class="stat-val">-</div>
           <div id="ovKeysSub" class="stat-sub">-</div>
         </div>
-        <div class="card kpi-card">
+        <div class="card kpi-card kpi-mustard">
           <div class="stat-label">Total Tokens</div>
           <div id="ovTokens" class="stat-val">-</div>
           <div id="ovTokensSub" class="stat-sub">-</div>
         </div>
-        <div class="card kpi-card">
+        <div class="card kpi-card kpi-sky">
           <div class="stat-label">Total Requests</div>
           <div id="ovReqs" class="stat-val">-</div>
           <div id="ovReqsSub" class="stat-sub">-</div>
         </div>
-        <div class="card kpi-card">
+        <div class="card kpi-card kpi-coral">
           <div class="stat-label">OpenAI Catalog</div>
           <div id="ovEps" class="stat-val">-</div>
           <div id="ovEpsSub" class="stat-sub">-</div>
