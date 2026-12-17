@@ -834,10 +834,16 @@ def render_config(pool=None) -> str:
     domain = appmod.get_domain_url()
     domain_line = f"domain url: <code>{_h(domain)}</code>\n" if domain else "domain url: <code>unset</code> (set <code>DOMAIN_URL</code> in .env)\n"
     port_num = appmod.get_active_port() if hasattr(appmod, "get_active_port") else os.getenv("PORT", "8000")
+    cf = appmod.get_cloudflared_status() if hasattr(appmod, "get_cloudflared_status") else {}
+    if cf.get("enabled"):
+        cf_bit = f"<code>{_h(cf.get('state', 'unknown'))}</code>" + (f" (pid={cf['pid']})" if cf.get("pid") else "")
+    else:
+        cf_bit = "<code>disabled</code>"
     return (
         "⚙️ <b>Configuration (V1–V10)</b>\n"
         f"{domain_line}"
         f"port: <code>{_h(port_num)}</code> (single port for API + WebApp)\n"
+        f"cloudflared tunnel: {cf_bit}\n"
         "mode: isolated paths per site — /v1→V1 … /v10→V10 (X-Site overrides)\n"
         f"<blockquote expandable><b>websites:</b>\n{sites_txt}</blockquote>\n"
         f"<blockquote>token budget/key: <code>{appmod.MAX_TOKENS_PER_KEY}</code> (0 = unlimited)\n"
@@ -1142,6 +1148,14 @@ def _make_health(pool):
     lines.append(f"<blockquote>{chr(10).join(site_lines) or '(none)'}</blockquote>")
     if pend:
         lines.append(f"\n⚠️ <code>{pend}</code> updates unsynced")
+    cf = appmod.get_cloudflared_status() if hasattr(appmod, "get_cloudflared_status") else {}
+    if cf.get("enabled"):
+        cf_detail = cf.get("state", "unknown")
+        if cf.get("pid"):
+            cf_detail += f", pid={cf['pid']}"
+        if cf.get("error"):
+            cf_detail += f" — {cf['error'][:60]}"
+        lines.append(f"☁️ Tunnel: <code>{_h(cf_detail)}</code>")
     lines.append("\n🛣 <code>/v1/…</code>→V1 … <code>/v10/…</code>→V10 · isolated routing")
     return "\n".join(lines)
 

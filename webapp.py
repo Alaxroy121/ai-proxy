@@ -177,6 +177,7 @@ DASHBOARD_HTML = """<!doctype html>
         <strong>Runtime &amp; Port</strong>
         <div class="muted" style="margin-top:8px;">Domain URL: <span id="setDomain" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">Active Port (API + WebApp): <span id="setPort" class="mono">-</span></div>
+        <div class="muted" style="margin-top:6px;">Cloudflare Tunnel: <span id="setTunnel" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">Storage: <span id="setStore" class="mono">-</span></div>
         <div class="muted" style="margin-top:6px;">OpenAI Endpoints: <span id="setEndpoints" class="mono">-</span></div>
       </div>

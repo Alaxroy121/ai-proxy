@@ -343,6 +343,10 @@ function renderSettings() {
   const h = STATE.health;
   document.getElementById('setDomain').textContent = STATE.domain_url || '(not set in .env)';
   document.getElementById('setPort').textContent = h.port || 8000;
+  const cf = h.cloudflared || {};
+  document.getElementById('setTunnel').textContent = cf.enabled
+    ? `${cf.state}${cf.pid ? ' (pid ' + cf.pid + ')' : ''}${cf.error ? ' — ' + cf.error : ''}`
+    : 'disabled (set CLOUDFLARED_TUNNEL_TOKEN in .env)';
   document.getElementById('setStore').textContent = h.store || 'file';
   document.getElementById('setEndpoints').textContent = `${h.openai_endpoints_count} endpoints`;
 }

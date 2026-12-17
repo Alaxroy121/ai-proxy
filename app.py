@@ -9,8 +9,11 @@ import codecs
 import json
 import math
 import os
+import platform
 import re
+import shutil
 import socket
+import tarfile
 import time
 import zlib
 from collections import deque
@@ -152,6 +155,139 @@ def set_env_port(port_spec: str) -> int:
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.environ["PORT"] = str(port)
     return port
+
+
+_CLOUDFLARED_STATUS: Dict[str, Any] = {
+    "state": "disabled",
+    "pid": None,
+    "binary": None,
+    "restarts": 0,
+    "error": "",
+    "started_at": None,
+}
+
+
+def parse_cloudflared_token(raw: str) -> str:
+    """Extract a clean Cloudflare Tunnel token from env value or pasted CLI command."""
+    s = (raw or "").strip().strip("'\"")
+    if not s:
+        return ""
+    m = re.search(r"--token(?:=|\s+)([^\s'\"]+)", s)
+    if m:
+        return m.group(1).strip().strip("'\"")
+    if re.match(r"^(?:CLOUDFLARED_)?TUNNEL_TOKEN=", s):
+        s = s.split("=", 1)[1].strip().strip("'\"")
+    parts = s.split()
+    if len(parts) > 1 and "cloudflared" in parts[0].lower():
+        return parts[-1].strip().strip("'\"")
+    return s
+
+
+def get_cloudflared_token() -> str:
+    raw = os.getenv("CLOUDFLARED_TUNNEL_TOKEN", "") or os.getenv("TUNNEL_TOKEN", "")
+    return parse_cloudflared_token(raw)
+
+
+def _local_cloudflared_path() -> Path:
+    return Path(__file__).resolve().parent / ".bin" / ("cloudflared.exe" if platform.system().lower() == "windows" else "cloudflared")
+
+
+def find_cloudflared_binary() -> Optional[str]:
+    custom = os.getenv("CLOUDFLARED_BIN", "").strip()
+    if custom and Path(custom).is_file():
+        return custom
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    local_bin = _local_cloudflared_path()
+    if local_bin.is_file():
+        return str(local_bin)
+    return None
+
+
+def _cloudflared_download_spec() -> Optional[tuple]:
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    arch_map = {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+        "i386": "386",
+        "i686": "386",
+        "armv7l": "arm",
+        "armv6l": "arm",
+        "arm": "arm",
+    }
+    cf_arch = arch_map.get(arch)
+    if not cf_arch:
+        return None
+    base = "https://github.com/cloudflare/cloudflared/releases/latest/download"
+    if sys_name == "linux":
+        return (f"{base}/cloudflared-linux-{cf_arch}", False)
+    if sys_name == "darwin" and cf_arch in ("amd64", "arm64"):
+        return (f"{base}/cloudflared-darwin-{cf_arch}.tgz", True)
+    return None
+
+
+async def ensure_cloudflared_binary() -> Optional[str]:
+    existing = find_cloudflared_binary()
+    if existing:
+        return existing
+    if os.getenv("CLOUDFLARED_AUTO_INSTALL", "1").strip().lower() in ("0", "false", "no"):
+        _CLOUDFLARED_STATUS["error"] = "cloudflared not found and CLOUDFLARED_AUTO_INSTALL=0"
+        return None
+    spec = _cloudflared_download_spec()
+    if not spec:
+        _CLOUDFLARED_STATUS["error"] = f"Unsupported platform for auto-install: {platform.system()} {platform.machine()}"
+        return None
+    url, is_tgz = spec
+    dest = _local_cloudflared_path()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(".tmp")
+    _CLOUDFLARED_STATUS["state"] = "installing"
+    print(f"[cloudflared] binary not found; downloading {url}")
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            if is_tgz:
+                tgz_path = dest.with_suffix(".tgz")
+                tgz_path.write_bytes(resp.content)
+                with tarfile.open(tgz_path, "r:gz") as tf:
+                    member = next((m for m in tf.getmembers() if m.name.endswith("cloudflared") and m.isfile()), None)
+                    if not member:
+                        raise RuntimeError("cloudflared binary missing from archive")
+                    with tf.extractfile(member) as src, open(tmp_path, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                tgz_path.unlink(missing_ok=True)
+            else:
+                tmp_path.write_bytes(resp.content)
+        if tmp_path.stat().st_size < 1024:
+            raise RuntimeError("downloaded cloudflared binary is empty")
+        os.chmod(tmp_path, 0o755)
+        tmp_path.replace(dest)
+        print(f"[cloudflared] installed to {dest}")
+        return str(dest)
+    except Exception as e:
+        tmp_path.unlink(missing_ok=True)
+        _CLOUDFLARED_STATUS["state"] = "error"
+        _CLOUDFLARED_STATUS["error"] = f"auto-install failed: {str(e)[:180]}"
+        print(f"[cloudflared] {_CLOUDFLARED_STATUS['error']}")
+        return None
+
+
+def get_cloudflared_status() -> Dict[str, Any]:
+    token = get_cloudflared_token()
+    return {
+        "enabled": bool(token),
+        "state": _CLOUDFLARED_STATUS["state"] if token else "disabled",
+        "pid": _CLOUDFLARED_STATUS["pid"] if token else None,
+        "binary": _CLOUDFLARED_STATUS["binary"] or find_cloudflared_binary(),
+        "restarts": _CLOUDFLARED_STATUS["restarts"],
+        "error": _CLOUDFLARED_STATUS["error"] if token else "",
+        "started_at": _CLOUDFLARED_STATUS["started_at"] if token else None,
+    }
 KEYS_FILE = os.getenv("KEYS_FILE", "keys.txt")
 USAGE_WAL = os.getenv("USAGE_WAL", "usage.wal")
 FLUSH_SEC = int(os.getenv("FLUSH_SEC", "5"))
@@ -1680,9 +1816,90 @@ async def lifespan(app: FastAPI):
                 print(f"[endpoints] auto-sync failed: {e}")
             await asyncio.sleep(max(300.0, OPENAI_ENDPOINTS_SYNC_HOURS * 3600.0))
 
+    async def _cloudflared_supervisor():
+        """Auto-start and supervise `cloudflared tunnel run` when CLOUDFLARED_TUNNEL_TOKEN is set."""
+        token = get_cloudflared_token()
+        if not token:
+            _CLOUDFLARED_STATUS.update({"state": "disabled", "pid": None, "error": ""})
+            return
+        bin_path = await ensure_cloudflared_binary()
+        if not bin_path:
+            if not _CLOUDFLARED_STATUS.get("error"):
+                _CLOUDFLARED_STATUS["error"] = "cloudflared binary unavailable"
+            _CLOUDFLARED_STATUS["state"] = "error"
+            return
+        _CLOUDFLARED_STATUS["binary"] = bin_path
+        backoff = 2.0
+        proc = None
+        try:
+            while True:
+                child_env = os.environ.copy()
+                child_env["TUNNEL_TOKEN"] = token
+                _CLOUDFLARED_STATUS["state"] = "starting"
+                _CLOUDFLARED_STATUS["error"] = ""
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        bin_path,
+                        "tunnel",
+                        "--no-autoupdate",
+                        "run",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=child_env,
+                    )
+                except Exception as e:
+                    _CLOUDFLARED_STATUS["state"] = "error"
+                    _CLOUDFLARED_STATUS["pid"] = None
+                    _CLOUDFLARED_STATUS["error"] = str(e)[:180]
+                    print(f"[cloudflared] failed to launch: {e}")
+                    await asyncio.sleep(backoff)
+                    backoff = min(30.0, backoff * 2)
+                    continue
+
+                _CLOUDFLARED_STATUS["pid"] = proc.pid
+                _CLOUDFLARED_STATUS["state"] = "running"
+                _CLOUDFLARED_STATUS["started_at"] = time.time()
+                print(f"[cloudflared] tunnel process started (pid={proc.pid})")
+                last_line = ""
+                if proc.stdout is not None:
+                    async for raw_line in proc.stdout:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if token in line:
+                            line = line.replace(token, "***")
+                        low = line.lower()
+                        if "registered tunnel connection" in low:
+                            _CLOUDFLARED_STATUS["state"] = "connected"
+                            backoff = 2.0
+                        if any(w in low for w in ("err", "failed", "unauthorized", "invalid")):
+                            last_line = line[:200]
+                        print(f"[cloudflared] {line}")
+                rc = await proc.wait()
+                _CLOUDFLARED_STATUS["pid"] = None
+                _CLOUDFLARED_STATUS["restarts"] += 1
+                _CLOUDFLARED_STATUS["state"] = "error"
+                _CLOUDFLARED_STATUS["error"] = last_line or f"exited with code {rc}"
+                print(f"[cloudflared] exited (code={rc}); restarting in {backoff:.0f}s")
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            _CLOUDFLARED_STATUS.update({"state": "stopped", "pid": None})
+            raise
+
     flush_task = asyncio.create_task(_flusher())
     reset_task = asyncio.create_task(_auto_resetter())
     endpoint_task = asyncio.create_task(_endpoint_syncer())
+    tunnel_task = asyncio.create_task(_cloudflared_supervisor())
 
     if TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_IDS:
         try:
@@ -1705,6 +1922,13 @@ async def lifespan(app: FastAPI):
     flush_task.cancel()
     reset_task.cancel()
     endpoint_task.cancel()
+    tunnel_task.cancel()
+    try:
+        await tunnel_task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
     try:
         await pool.outbox.flush(store)
         pool.store_ok = True
@@ -2094,6 +2318,7 @@ async def health():
         "store_ok": pool.store_ok,
         "store_error": pool.last_store_error,
         "pending_updates": pool.pending_count(),
+        "cloudflared": get_cloudflared_status(),
     }
 
 
