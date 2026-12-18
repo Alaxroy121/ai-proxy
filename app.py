@@ -1816,6 +1816,67 @@ async def lifespan(app: FastAPI):
                 print(f"[endpoints] auto-sync failed: {e}")
             await asyncio.sleep(max(300.0, OPENAI_ENDPOINTS_SYNC_HOURS * 3600.0))
 
+    async def _start_ipv6_loopback_bridge(port: int):
+        """Bridge [::1]:port -> 127.0.0.1:port so `localhost` tunnel origins work when uvicorn binds 0.0.0.0."""
+        async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            up_writer = None
+            try:
+                up_reader, up_writer = await asyncio.open_connection("127.0.0.1", port)
+                async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter):
+                    try:
+                        while True:
+                            chunk = await src.read(65536)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            await dst.drain()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            if dst.can_write_eof():
+                                dst.write_eof()
+                        except Exception:
+                            pass
+                await asyncio.gather(_pump(reader, up_writer), _pump(up_reader, writer))
+            except Exception:
+                pass
+            finally:
+                for w in (writer, up_writer):
+                    if w is not None:
+                        try:
+                            w.close()
+                        except Exception:
+                            pass
+
+        try:
+            srv = await asyncio.start_server(_pipe, host="::1", port=port)
+            print(f"[network] IPv6 loopback bridge listening on [::1]:{port} -> 127.0.0.1:{port}")
+            return srv
+        except OSError:
+            return None
+
+    async def _notify_tunnel_502(detail: str, active_port: int):
+        if tg_app is None or not TELEGRAM_ADMIN_IDS:
+            return
+        now = time.time()
+        if now - _CLOUDFLARED_STATUS.get("_last_alert_at", 0) < 120:
+            return
+        _CLOUDFLARED_STATUS["_last_alert_at"] = now
+        from html import escape as _he
+        msg = (
+            "⚠️ <b>Cloudflare Tunnel 502 (Origin Unreachable)</b>\n"
+            f"<code>{_he(detail[:180])}</code>\n\n"
+            f"In Cloudflare Zero Trust → Tunnels → Public Hostname, set:\n"
+            f"• <b>Type:</b> <code>HTTP</code> (not HTTPS)\n"
+            f"• <b>URL:</b> <code>127.0.0.1:{active_port}</code>"
+        )
+        for aid in TELEGRAM_ADMIN_IDS:
+            try:
+                await tg_app.bot.send_message(int(aid), msg, parse_mode="HTML")
+            except Exception:
+                pass
+
     async def _cloudflared_supervisor():
         """Auto-start and supervise `cloudflared tunnel run` when CLOUDFLARED_TUNNEL_TOKEN is set."""
         token = get_cloudflared_token()
@@ -1829,6 +1890,7 @@ async def lifespan(app: FastAPI):
             _CLOUDFLARED_STATUS["state"] = "error"
             return
         _CLOUDFLARED_STATUS["binary"] = bin_path
+        active_port = get_active_port()
         backoff = 2.0
         proc = None
         try:
@@ -1859,7 +1921,10 @@ async def lifespan(app: FastAPI):
                 _CLOUDFLARED_STATUS["pid"] = proc.pid
                 _CLOUDFLARED_STATUS["state"] = "running"
                 _CLOUDFLARED_STATUS["started_at"] = time.time()
-                print(f"[cloudflared] tunnel process started (pid={proc.pid})")
+                print(
+                    f"[cloudflared] tunnel process started (pid={proc.pid}); "
+                    f"ensure Cloudflare Public Hostname points to HTTP -> 127.0.0.1:{active_port}"
+                )
                 last_line = ""
                 if proc.stdout is not None:
                     async for raw_line in proc.stdout:
@@ -1871,9 +1936,13 @@ async def lifespan(app: FastAPI):
                         low = line.lower()
                         if "registered tunnel connection" in low:
                             _CLOUDFLARED_STATUS["state"] = "connected"
+                            _CLOUDFLARED_STATUS["error"] = ""
                             backoff = 2.0
-                        if any(w in low for w in ("err", "failed", "unauthorized", "invalid")):
+                        if any(w in low for w in ("unable to reach the origin", "err ", "error=", "failed", "unauthorized", "invalid")):
                             last_line = line[:200]
+                            _CLOUDFLARED_STATUS["error"] = last_line
+                            if "unable to reach the origin" in low or "connection refused" in low or "tls:" in low:
+                                asyncio.create_task(_notify_tunnel_502(last_line, active_port))
                         print(f"[cloudflared] {line}")
                 rc = await proc.wait()
                 _CLOUDFLARED_STATUS["pid"] = None
@@ -1896,6 +1965,7 @@ async def lifespan(app: FastAPI):
             _CLOUDFLARED_STATUS.update({"state": "stopped", "pid": None})
             raise
 
+    ipv6_bridge = await _start_ipv6_loopback_bridge(get_active_port())
     flush_task = asyncio.create_task(_flusher())
     reset_task = asyncio.create_task(_auto_resetter())
     endpoint_task = asyncio.create_task(_endpoint_syncer())
@@ -1923,6 +1993,12 @@ async def lifespan(app: FastAPI):
     reset_task.cancel()
     endpoint_task.cancel()
     tunnel_task.cancel()
+    if ipv6_bridge is not None:
+        ipv6_bridge.close()
+        try:
+            await ipv6_bridge.wait_closed()
+        except Exception:
+            pass
     try:
         await tunnel_task
     except asyncio.CancelledError:
